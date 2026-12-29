@@ -453,6 +453,47 @@ def _expand_madr(M_elemid: wp.array2d[int], addresses_out: wp.array2d[int]):
 
 
 class IOTest(parameterized.TestCase):
+  def test_rebuild_xyz_flex(self):
+    if not wp.get_device().is_cuda:
+      self.skipTest("Device remeshing needs CUDA.")
+    spec = mujoco.MjSpec.from_string("""
+      <mujoco>
+        <option integrator="discrete" solver="CG" jacobian="sparse" gravity="0 0 0"/>
+        <worldbody>
+          <flexcomp name="solid" type="grid" dim="3" count="4 4 4" spacing=".1 .1 .1" radius=".005">
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    spec.flexes[0].elastic3d = 1
+    model = spec.compile()
+    m = mjwarp.put_model(model)
+    m.opt.run_collision_detection = False
+    d = mjwarp.make_data(model, nconmax=0, njmax=0, njmax_nnz=0)
+    inputs = dict(
+      rest=wp.array(model.body_pos[1:], dtype=wp.vec3),
+      mass=wp.array(model.body_mass[1:], dtype=float),
+      vert0=m.flex_vert0,
+      stiffness=m.flex_stiffness,
+      lengths=wp.array(model.flexedge_length0[model.flex_elemedge], dtype=float),
+      damping=0.0,
+    )
+    invalid = model.flex_elem.copy()
+    invalid[0] = m.nflexvert
+    with self.assertRaisesRegex(ValueError, "distinct vertices"):
+      mjwarp.rebuild_flex(m, d, elements=wp.array(invalid, dtype=int), **inputs)
+    edited, data = mjwarp.rebuild_flex(m, d, elements=m.flex_elem, **inputs)
+    for field in ("efm_K_rownnz", "efm_K_rowadr", "efm_K_colind"):
+      np.testing.assert_array_equal(getattr(edited, field).numpy(), getattr(m, field).numpy())
+    velocity = np.random.default_rng(17).normal(0, 0.05, (1, m.nv)).astype(np.float32)
+    data.qvel.assign(velocity)
+    d.qvel.assign(velocity)
+    mjwarp.step(edited, data)
+    mjwarp.step(m, d)
+    np.testing.assert_allclose(data.qvel.numpy(), d.qvel.numpy(), atol=1e-5)
+
   def test_direct_flex_layout(self):
     model = mujoco.MjModel.from_xml_string("""
       <mujoco>
