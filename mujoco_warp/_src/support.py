@@ -41,6 +41,15 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
+@wp.func
+def madr(M_elemid: wp.array2d[int], row: int, col: int) -> int:
+  """Return the native CSR address, or -1 for a structurally absent entry."""
+  local = col - wp.max(0, row + 1 - M_elemid.shape[1])
+  if local < 0 or col > row:
+    return -1
+  return M_elemid[row, local]
+
+
 # TODO(team): kernel analyzer array slice?
 @wp.func
 def next_act(

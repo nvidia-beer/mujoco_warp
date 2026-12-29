@@ -4509,8 +4509,51 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  @parameterized.product(nworld=(1, 2), iterations=(0, 1))
-  def test_eff_solve_pcg_overflow(self, nworld, iterations):
+  @parameterized.parameters(1, 2)
+  def test_large_flex_pcg(self, nworld):
+    """Check packed XYZ matvecs and multi-block stopping against native MuJoCo."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" integrator="discrete" jacobian="sparse" gravity="0 0 0" tolerance="1e-6"/>
+        <worldbody>
+          <flexcomp name="solid" type="grid" count="12 12 10" spacing=".05 .05 .05" dim="3" mass="10" radius=".002">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+      njmax_nnz=0,
+    )
+    self.assertGreaterEqual(m.nv, 4096)
+    self.assertGreaterEqual(m.nefmK, 12 * m.nv)
+    qvel = np.zeros((nworld, m.nv), dtype=np.float32)
+    qvel[0, ::17] = 0.03
+    d.qvel.assign(qvel)
+    d.qacc_smooth.fill_(wp.inf)
+    mjw.forward(m, d)
+    result = d.qacc_smooth.numpy()
+    for w in range(nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qvel[:] = qvel[w]
+      mujoco.mj_forward(mjm, ref)
+      np.testing.assert_allclose(result[w], ref.qacc_smooth, rtol=1e-3, atol=1e-3)
+    if nworld == 2:
+      self.assertFalse(np.allclose(result[0], result[1]))
+
+    # Re-evaluate the residual through the ordinary CSR operator after PCG.
+    product = wp.empty_like(d.qacc_smooth)
+    derivative.eff_mul_m(m, d, product, d.qacc_smooth)
+    rhs = d.qfrc_smooth.numpy() + d.efm_c.numpy() + d.efm_ca.numpy()
+    err = np.linalg.norm(product.numpy() - rhs, axis=1)
+    self.assertTrue(np.all(err <= 2e-5 * np.linalg.norm(rhs, axis=1) + 1e-8), err)
+
+  @parameterized.product(nworld=(1, 2), iterations=(0, 1), custom=(False, True))
+  def test_eff_solve_pcg_overflow(self, nworld, iterations, custom):
     """Verifies eff_solve sets OverflowType.ITERATIONS only when PCG runs and does not converge."""
     _, _, m, d = test_data.fixture(
       xml="""
@@ -4536,7 +4579,26 @@ class DerivativeTest(parameterized.TestCase):
     d.qacc_smooth.fill_(wp.inf)
     d.overflow.zero_()
 
+    setups = []
+    if custom:
+      # A pass-through wrapper must preserve the solve, including zero RHS worlds.
+      reference = wp.empty_like(d.qacc_smooth)
+      derivative.eff_solve(m, d, reference, qfrc=wp.array(qfrc, dtype=float))
+      d.overflow.zero_()
+
+      def factory(model, data, rhs, mul, base):
+        self.assertIs(model, m)
+        self.assertIs(data, d)
+        setups.append(rhs)
+        return base
+
+      m.callback.eff_preconditioner = factory
+
     derivative.eff_solve(m, d, d.qacc_smooth, qfrc=wp.array(qfrc, dtype=float))
+
+    if custom:
+      self.assertLen(setups, int(iterations > 0))
+      np.testing.assert_allclose(d.qacc_smooth.numpy(), reference.numpy(), atol=1e-5, rtol=1e-5)
 
     overflow = d.overflow.numpy()
     if iterations == 0:

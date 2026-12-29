@@ -1214,6 +1214,11 @@ class Callback:
     act_bias: custom actuator biases, writes to ``Data.actuator_force``
     sensor: custom sensors, writes to ``Data.sensordata``
     contactfilter: custom contact filtering, writes to ``Data.contact``
+    eff_preconditioner: optional discrete PCG factory ``(m, d, rhs, mul, base)``.
+      ``mul(out, vec)`` applies the effective metric. Return a fixed SPD operator
+      with the signature of ``base(out, vec, skip)``; skip is a done mask or None.
+      Setup runs once per iterative solve. The operator must be graph capturable
+      and allocate no memory inside the conditional loop.
   """
 
   passive: Callable | None = None
@@ -1223,6 +1228,7 @@ class Callback:
   act_bias: Callable | None = None
   sensor: Callable | None = None
   contactfilter: Callable | None = None
+  eff_preconditioner: Callable | None = None
 
 
 @dataclasses.dataclass
@@ -1692,6 +1698,7 @@ class Model:
     efm_chol_active: whether 1D rod effective Cholesky preconditioner is active
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
+    efm_constraint_nv: DOF prefix supporting constraints without an independent trailing flex
     efm_general_csr: whether efm_K CSR uses general articulated Jacobian assembly
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
@@ -1787,7 +1794,7 @@ class Model:
     qLD_updates: sparse factor updates grouped by tree level
     qLD_all_updates: tuple of all levels concatenated
     qLD_level_offsets: tuple of start offsets for each level
-    M_elemid: (row, col) -> CSR madr addresses; -1 if not a chain ancestor
+    M_elemid: lower-band CSR address lookup (use support.madr); -1 if not a chain ancestor
     M_hinit_i: row index of each CSR M entry; for densifying M into the dense Newton H (nC,)
     M_tile_colmask: per Newton H tile, bitmask of the tiles above it coupled by M; read by the
                     sparse-tile Newton Cholesky                  (nv_tile, nv_tile_word)
@@ -2306,6 +2313,7 @@ class Model:
   efm_chol_active: bool
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
+  efm_constraint_nv: int
   efm_general_csr: bool
   efm_max_chain: int
   flex_interp_assemblable: bool
@@ -2392,7 +2400,7 @@ class Model:
   qLD_updates: tuple[array("nqLD_all_updates", wp.vec3i), ...]
   qLD_all_updates: array("nqLD_all_updates", wp.vec3i)
   qLD_level_offsets: array("nqLD_level_offsets", int)
-  M_elemid: array("nv", "nv", int)  # (row, col) -> CSR madr address; -1 if col is not a chain ancestor of row
+  M_elemid: array("nv", "M_bandwidth", int)  # column zero represents max(0, row + 1 - bandwidth)
   M_hinit_i: array("nC", int)  # row index of each CSR M entry (for densifying M into the dense Newton H)
   M_tile_colmask: array("nv_tile", "nv_tile_word", wp.uint64)  # per Newton H tile, bitmask of the tiles above it coupled by M
   M_tile_offdiag: array("nv_tile", int)  # per Newton H tile, whether M couples DOFs within it

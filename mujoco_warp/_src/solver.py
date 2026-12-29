@@ -254,11 +254,19 @@ def _inertia_scale_tiled(
   M_rowadr: wp.array[int],
   # Data in:
   M_in: wp.array2d[float],
+  parallel: bool,
   # Out:
   inertia_scale_out: wp.array[float],
 ):
   worldid, lane = wp.tid()
   trace = float(0.0)
+  if parallel:
+    for i in range(lane, nv, wp.block_dim()):
+      trace += M_in[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    total = wp.tile_sum(wp.tile(trace))[0]
+    if lane == 0:
+      inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, total)
+    return
   for start in range(0, nv, smooth.WORLD_SUM_CHUNK):
     rowadr = wp.tile_load(M_rowadr, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
     rownnz = wp.tile_load(M_rownnz, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
@@ -275,12 +283,13 @@ def _inertia_scale_tiled(
 def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp.array[float], d: types.Data | None = None):
   enable_sleep = bool(m.opt.enableflags & types.EnableBit.SLEEP) and d is not None
   if not enable_sleep and m.nv > smooth.WORLD_SUM_BLOCK:
+    parallel = m.nv >= 4096 and M.device.is_cuda and not m.opt.deterministic
     wp.launch_tiled(
       _inertia_scale_tiled,
       dim=M.shape[0],
-      inputs=[m.nv, m.M_rownnz, m.M_rowadr, M],
+      inputs=[m.nv, m.M_rownnz, m.M_rowadr, M, parallel],
       outputs=[inertia_scale],
-      block_dim=smooth.WORLD_SUM_BLOCK,
+      block_dim=512 if parallel else smooth.WORLD_SUM_BLOCK,
     )
   else:
     ncdof = d.ncdof if d is not None else wp.empty(0, dtype=int, device=M.device)
@@ -1937,9 +1946,12 @@ def _mul_jac_vec(
   sc = _sparse_compact(ctx)
   sparse = sc or m.is_sparse
   if sparse:
-    dofs_per_thread = m.nv
+    # Sparse rows use their stored column indices, not a statically unrolled
+    # DOF loop. Reuse the kernel when a rebuild changes the number of DOFs.
+    nv = dofs_per_thread = 0
     threads_per_efc = 1
   else:
+    nv = m.nv
     dofs_per_thread = 20 if m.nv > 50 else 50
     threads_per_efc = ceil(m.nv / dofs_per_thread)
 
@@ -1948,7 +1960,7 @@ def _mul_jac_vec(
 
   dj = ctx.compact_d_full if sc else d
   det_atomics = bool(m.opt.deterministic & types.DeterminismType.ATOMICS)
-  kernel = _mul_jac_vec_kernel(sparse, m.nv, dofs_per_thread, sc, subtract_aref, det_atomics)
+  kernel = _mul_jac_vec_kernel(sparse, nv, dofs_per_thread, sc, subtract_aref, det_atomics)
   efc_stride = efc_threads_per_world(d.nworld, d.njmax, d.qacc.device, kernel) if sparse else d.njmax
   wp.launch(
     kernel,
@@ -3204,7 +3216,7 @@ def _update_gradient_init_h_sparse(compact: bool, has_friction: bool = True):
           h = wp.where(r == c, 1.0, 0.0)
         elif not padded:
           # sparse M is stored in the lower triangle and dof_c >= dof_r
-          elemid = M_elemid[dof_c, dof_r]
+          elemid = support.madr(M_elemid, dof_c, dof_r)
           if elemid >= 0:
             h = M_in[worldid, elemid]
           # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while
@@ -4752,6 +4764,50 @@ def _add_discrete_metric_h(
     )
 
 
+def independent_metric_block(m: types.Model, d: types.Data) -> types.Model | None:
+  """Small leading equality block certified independent of a large trailing flex."""
+  prefix = m.efm_constraint_nv
+  if (
+    0 < prefix <= 256
+    and m.nv >= 4096
+    and m.neq
+    and d.nworld <= 8
+    and d.qacc.device.is_cuda
+    and m.opt.iterations > 0
+    and m.opt.integrator == types.IntegratorType.DISCRETE
+    and m.opt.solver == types.SolverType.CG
+    and m.is_sparse
+    and m.opt.disableflags & types.DisableBit.WARMSTART
+    and not (m.has_non_simple_flex or m.efm0_active or m.efm_chol_active)
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not m.opt.deterministic
+    and not m.opt.run_collision_detection
+    and d.naconmax == 0
+  ):
+    tile = types.TILE_SIZE_JTDAJ_DENSE
+    padded = ((prefix + 3) // 4) * 4 if prefix <= types.H_ONE_TILE_MAX else (prefix // tile + 1) * tile
+    return dataclasses.replace(m, nv=prefix, nv_pad=padded)
+  return None
+
+
+def eff_solve_partitioned(m: types.Model, d: types.Data, small: types.Model):
+  """Solve both diagonal blocks without the large block inheriting the small block's RHS scale."""
+  rhs = wp.empty_like(d.qacc_smooth)
+  wp.launch(
+    _add_qfrc_smooth_eff,
+    dim=(d.nworld, m.nv),
+    inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca],
+    outputs=[rhs],
+  )
+  # Keep global column indices, but make the leading RHS zero. All twist
+  # chains lie in that block, so its tridiagonal solve is not needed in PCG.
+  rhs[:, : small.nv].zero_()
+  derivative.eff_solve(dataclasses.replace(m, nflexrodedge=0), d, d.qacc_smooth, qfrc=rhs, compact_from=small.nv)
+  leading = wp.empty((d.nworld, small.nv), dtype=float)
+  eff_solve_newton(small, d, leading)
+  wp.copy(d.qacc_smooth[:, : small.nv], leading)
+
+
 def use_eff_solve_newton(m: types.Model, d: types.Data) -> bool:
   """Whether direct Cholesky can solve the unconstrained effective-metric system."""
   return (
@@ -4765,9 +4821,37 @@ def use_eff_solve_newton(m: types.Model, d: types.Data) -> bool:
   )
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _add_sparse_equalities(
+  ne_in: wp.array[int],
+  rowadr_in: wp.array2d[int],
+  rownnz_in: wp.array2d[int],
+  colind_in: wp.array3d[int],
+  J_in: wp.array3d[float],
+  D_in: wp.array2d[float],
+  aref_in: wp.array2d[float],
+  h_out: wp.array3d[float],
+  rhs_out: wp.array2d[float],
+):
+  """Add Jᵀ D J and Jᵀ D aref for the always-quadratic equality rows."""
+  worldid, row = wp.tid()
+  if row >= ne_in[worldid]:
+    return
+  start = rowadr_in[worldid, row]
+  end = start + rownnz_in[worldid, row]
+  for i in range(start, end):
+    r = colind_in[worldid, 0, i]
+    value = J_in[worldid, 0, i] * D_in[worldid, row]
+    wp.atomic_add(rhs_out, worldid, r, value * aref_in[worldid, row])
+    for j in range(start, end):
+      c = colind_in[worldid, 0, j]
+      if c >= r:
+        wp.atomic_add(h_out, worldid, r, c, value * J_in[worldid, 0, j])
+
+
 @event_scope
-def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
-  """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization."""
+def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float], *, equalities: bool = False):
+  """Factor the effective metric, optionally including sparse equality curvature."""
   nworld = d.nworld
   nv = m.nv
   nv_pad = m.nv_pad
@@ -4792,6 +4876,13 @@ def eff_solve_newton(m: types.Model, d: types.Data, qacc: wp.array2d[float]):
     inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca],
     outputs=[rhs],
   )
+  if equalities:
+    wp.launch(
+      _add_sparse_equalities,
+      dim=(nworld, d.njmax),
+      inputs=[d.ne, d.efc.J_rowadr, d.efc.J_rownnz, d.efc.J_colind, d.efc.J, d.efc.D, d.efc.aref],
+      outputs=[h, rhs],
+    )
 
   if nv <= types.H_ONE_TILE_MAX:
     wp.launch_tiled(
@@ -6046,6 +6137,7 @@ def solve(m: types.Model, d: types.Data):
 
 def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = False):
   """Finds forces that satisfy constraints."""
+  full_data = d
   if m.opt.integrator == types.IntegratorType.DISCRETE:
     d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx))
 
@@ -6074,7 +6166,16 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
   if warmstart and run_qacc_smooth and m.opt.integrator == types.IntegratorType.DISCRETE and not compact:
     _warmstart_best(m, d, ctx)
 
-  #  context
+  # With a certified independent trailing flex, J = [J1, 0]. Only the
+  # leading block needs a constrained correction. Start CG at the native
+  # Newton solution of that small quadratic, not at the previous frame.
+  small = independent_metric_block(m, d) if run_qacc_smooth and not compact else None
+  if small is not None:
+    estimate = wp.empty((d.nworld, small.nv), dtype=float)
+    eff_solve_newton(small, full_data, estimate, equalities=True)
+    wp.copy(d.qacc[:, : small.nv], estimate)
+
+  # Initialize the full metric product, equality forces and inertia scale.
   init_context(m, d, ctx, grad=False, compact=compact)
   if ctx.nsolving is not None:
     nsolving = ctx.nsolving

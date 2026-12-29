@@ -3910,7 +3910,10 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
   if smooth.skip_qacc_smooth(m, d):
     return
   if m.opt.integrator == IntegratorType.DISCRETE:
-    if solver.use_eff_solve_newton(m, d):
+    small = solver.independent_metric_block(m, d)
+    if small is not None:
+      solver.eff_solve_partitioned(m, d, small)
+    elif solver.use_eff_solve_newton(m, d):
       solver.eff_solve_newton(m, d, d.qacc_smooth)
     else:
       derivative.eff_solve(m, d, d.qacc_smooth)

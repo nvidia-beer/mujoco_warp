@@ -31,6 +31,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
+from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
@@ -445,7 +446,102 @@ _MESH_RANDOMIZE_XML = """
 """
 
 
+@wp.kernel
+def _expand_madr(M_elemid: wp.array2d[int], addresses_out: wp.array2d[int]):
+  i, j = wp.tid()
+  addresses_out[i, j] = support.madr(M_elemid, i, j)
+
+
 class IOTest(parameterized.TestCase):
+  def test_direct_flex_layout(self):
+    model = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="solid" type="grid" dim="3" count="3 3 3" spacing=".1 .1 .1" radius=".005"/>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertTrue(io._flex_simple(model, 0))
+    self.assertEqual(io._calculate_efm_con_max_dof(model), 24)
+    # An atypical first element cannot determine the maximum for the rest.
+    model.flex_vertbodyid[model.flex_elem[0]] = 0
+    self.assertEqual(io._calculate_efm_con_max_dof(model), 24)
+    self.assertTrue(io._flex_simple(model, 0))
+    model.jnt_axis[model.body_jntadr[model.flex_vertbodyid[model.flex_elem[1]]]] = [0, 1, 0]
+    self.assertFalse(io._flex_simple(model, 0))
+
+  def test_constraint_prefix(self):
+    model = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="rod" type="grid" dim="1" count="5 1 1" spacing=".1 .1 .1" radius=".005">
+            <edge equality="true"/>
+          </flexcomp>
+          <flexcomp name="solid" type="grid" dim="3" count="2 2 2" spacing=".1 .1 .1" radius=".005">
+            <elasticity young="1000" poisson=".3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    prefix = model.nv - 3 * model.flex_vertnum[-1]
+    self.assertEqual(io._constraint_prefix(model), prefix)
+    model.eq_obj1id[0] = 1
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+    model.eq_obj1id[0] = 0
+    model.dof_frictionloss[-1] = 1.0
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+    model.dof_frictionloss[-1] = 0.0
+    model.flex_vertbodyid[0] = model.flex_vertbodyid[-1]
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+
+  def test_device_flex_ancestors(self):
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <worldbody>
+          <body>
+            <joint/><geom type="sphere" size=".01"/>
+            <body pos=".1 0 0"><geom type="sphere" size=".01"/></body>
+          </body>
+          <flexcomp name="strand" type="grid" dim="1" count="5 1 1" pos="0 0 1" spacing=".1 .1 .1" radius=".005">
+            <edge equality="true"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    mask = m.body_isdofancestor.numpy()
+    np.testing.assert_array_equal(mask[:, : mjm.nv], io._body_isdofancestor(mjm))
+    np.testing.assert_array_equal(mask[:, mjm.nv :], 0)
+
+  def test_banded_mass_lookup(self):
+    # Branching trees: include holes inside the band and absent entries between trees.
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option solver="CG" jacobian="sparse"/>
+        <default><geom type="sphere" size=".01" contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <replicate count="345" offset="0.1 0 0">
+            <body>
+              <joint/><geom/>
+              <body pos="0 .04 0"><joint/><geom/></body>
+              <body pos="0 -.04 0"><joint/><geom/></body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """,
+      nconmax=1,
+      njmax=1,
+    )
+    self.assertEqual(m.M_elemid.shape, (mjm.nv, 3))
+    actual = wp.empty((mjm.nv, mjm.nv), dtype=int)
+    wp.launch(_expand_madr, dim=actual.shape, inputs=[m.M_elemid], outputs=[actual])
+    expected = np.full(actual.shape, -1, dtype=np.int32)
+    expected[np.repeat(np.arange(mjm.nv), mjm.M_rownnz), mjm.M_colind] = np.arange(mjm.nC)
+    np.testing.assert_array_equal(actual.numpy(), expected)
+
   @parameterized.named_parameters(
     dict(
       testcase_name="control_timestamps",

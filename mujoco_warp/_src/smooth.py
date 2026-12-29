@@ -393,6 +393,8 @@ def _flex_nodes(
 def _flex_edges(
   # Model:
   body_rootid: wp.array[int],
+  dof_bodyid: wp.array[int],
+  flex_simple: wp.array[bool],
   flex_vertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_edge: wp.array[wp.vec2i],
@@ -436,6 +438,18 @@ def _flex_edges(
   rowadr = flexedge_J_rowadr[edgeid]
   root1 = body_rootid[b1]
   root2 = body_rootid[b2]
+  # Independent slide bodies have no rotational Jacobian or parent
+  # contributions. Avoid random reads from the body-by-DOF ancestor map.
+  if flex_simple[f] and root1 == b1 and root2 == b2 and b1 != b2:
+    speed = float(0.0)
+    for i in range(rownnz):
+      dofid = flexedge_J_colind[rowadr + i]
+      projection = wp.dot(wp.spatial_bottom(cdof_in[worldid, dofid]), edge)
+      value = -projection if dof_bodyid[dofid] == b1 else projection
+      flexedge_J_out[worldid, rowadr + i] = value
+      speed += value * qvel_in[worldid, dofid]
+    flexedge_velocity_out[worldid, edgeid] = speed
+    return
   com1 = subtree_com_in[worldid, root1]
   com2 = com1 if root2 == root1 else subtree_com_in[worldid, root2]
   offset1 = pos1 - com1
@@ -844,6 +858,8 @@ def flex(m: Model, d: Data):
     dim=(d.nworld, m.nflexedge),
     inputs=[
       m.body_rootid,
+      m.dof_bodyid,
+      m.flex_simple,
       m.flex_vertadr,
       m.flex_vertbodyid,
       m.flex_edge,
@@ -981,6 +997,7 @@ def _subtree_com_world_tiled(
   subtree_com_in: wp.array2d[wp.vec3],
   # In:
   rootid_in: wp.array[int],
+  parallel: bool,
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
 ):
@@ -997,6 +1014,14 @@ def _subtree_com_world_tiled(
   if lane == 0:
     com = xipos_in[worldid, 0] * body_mass[worldid % body_mass.shape[0], 0]
   nroot = rootid_in.shape[0]
+  if parallel:
+    for i in range(lane, nroot, wp.block_dim()):
+      root = rootid_in[i]
+      com += subtree_com_in[worldid, root] * body_subtreemass[subtreemass_id, root]
+    total = wp.tile_reduce(wp.add, wp.tile(com, preserve_type=True))[0]
+    if lane == 0:
+      subtree_com_out[worldid, 0] = total / mass
+    return
   for start in range(0, nroot, WORLD_SUM_CHUNK):
     rootid = wp.tile_load(rootid_in, shape=(WORLD_SUM_CHUNK,), offset=(start,), storage="shared")
     root_com = wp.tile_load_indexed(subtree_com_in[worldid], rootid, shape=(WORLD_SUM_CHUNK,), storage="shared")
@@ -1117,12 +1142,13 @@ def com_pos(m: Model, d: Data):
     outputs=[d.subtree_com],
   )
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+    parallel = m.body_tree[1].shape[0] >= 1024 and d.qacc.device.is_cuda and not m.opt.deterministic
     wp.launch_tiled(
       _subtree_com_world_tiled,
       dim=d.nworld,
-      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
+      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1], parallel],
       outputs=[d.subtree_com],
-      block_dim=WORLD_SUM_BLOCK,
+      block_dim=512 if parallel else WORLD_SUM_BLOCK,
     )
   else:
     wp.launch(
@@ -1988,12 +2014,20 @@ def _cfrc_world_tiled(
   cfrc_int_in: wp.array2d[wp.spatial_vector],
   # In:
   rootid_in: wp.array[int],
+  parallel: bool,
   # Data out:
   cfrc_int_out: wp.array2d[wp.spatial_vector],
 ):
   worldid, lane = wp.tid()
   frc = wp.spatial_vector()
   nroot = rootid_in.shape[0]
+  if parallel:
+    for i in range(lane, nroot, wp.block_dim()):
+      frc += cfrc_int_in[worldid, rootid_in[i]]
+    total = wp.tile_reduce(wp.add, wp.tile(frc, preserve_type=True))[0]
+    if lane == 0:
+      cfrc_int_out[worldid, 0] = total
+    return
   for start in range(0, nroot, WORLD_SUM_CHUNK):
     rootid = wp.tile_load(rootid_in, shape=(WORLD_SUM_CHUNK,), offset=(start,), storage="shared")
     root_frc = wp.tile_load_indexed(cfrc_int_in[worldid], rootid, shape=(WORLD_SUM_CHUNK,), storage="shared")
@@ -2010,8 +2044,13 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional
   wp.launch(_cfrc, dim=[d.nworld, m.nbody], inputs=[d.cinert, d.cvel, d.cacc, d.cfrc_ext, flg_cfrc_ext], outputs=[cfrc_body])
   wp.launch(_cfrc_subtree, dim=(d.nworld, m.nbody), inputs=[m.body_subtreenum, cfrc_body], outputs=[d.cfrc_int])
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+    parallel = m.body_tree[1].shape[0] >= 1024 and d.qacc.device.is_cuda and not m.opt.deterministic
     wp.launch_tiled(
-      _cfrc_world_tiled, dim=d.nworld, inputs=[d.cfrc_int, m.body_tree[1]], outputs=[d.cfrc_int], block_dim=WORLD_SUM_BLOCK
+      _cfrc_world_tiled,
+      dim=d.nworld,
+      inputs=[d.cfrc_int, m.body_tree[1], parallel],
+      outputs=[d.cfrc_int],
+      block_dim=512 if parallel else WORLD_SUM_BLOCK,
     )
   else:
     wp.launch(_cfrc_world, dim=d.nworld, inputs=[m.nbody, m.body_subtreenum, d.cfrc_int], outputs=[d.cfrc_int])
