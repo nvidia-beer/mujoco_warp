@@ -485,6 +485,9 @@ class IOTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "distinct vertices"):
       mjwarp.rebuild_flex(m, d, elements=wp.array(invalid, dtype=int), **inputs)
     edited, data = mjwarp.rebuild_flex(m, d, elements=m.flex_elem, **inputs)
+    self.assertEqual(m.efm_K_blockadr.size, 0)
+    self.assertEqual(edited.efm_K_blockadr.size, 2 * edited.nflexedge + edited.nflexvert)
+    np.testing.assert_allclose(edited.body_subtreemass.numpy()[0], model.body_subtreemass, rtol=1e-6)
     for field in ("efm_K_rownnz", "efm_K_rowadr", "efm_K_colind"):
       np.testing.assert_array_equal(getattr(edited, field).numpy(), getattr(m, field).numpy())
     velocity = np.random.default_rng(17).normal(0, 0.05, (1, m.nv)).astype(np.float32)
@@ -492,6 +495,7 @@ class IOTest(parameterized.TestCase):
     d.qvel.assign(velocity)
     mjwarp.step(edited, data)
     mjwarp.step(m, d)
+    np.testing.assert_allclose(data.efm_K_val.numpy(), d.efm_K_val.numpy(), atol=1e-7)
     np.testing.assert_allclose(data.qvel.numpy(), d.qvel.numpy(), atol=1e-5)
 
   def test_direct_flex_layout(self):

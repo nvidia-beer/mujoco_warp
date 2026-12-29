@@ -254,6 +254,7 @@ def _inertia_scale_tiled(
   M_rowadr: wp.array[int],
   # Data in:
   M_in: wp.array2d[float],
+  # In:
   parallel: bool,
   # Out:
   inertia_scale_out: wp.array[float],
@@ -289,7 +290,7 @@ def launch_inertia_scale(m: types.Model, M: wp.array2d[float], inertia_scale: wp
       dim=M.shape[0],
       inputs=[m.nv, m.M_rownnz, m.M_rowadr, M, parallel],
       outputs=[inertia_scale],
-      block_dim=512 if parallel else smooth.WORLD_SUM_BLOCK,
+      block_dim=1024 if parallel else smooth.WORLD_SUM_BLOCK,
     )
   else:
     ncdof = d.ncdof if d is not None else wp.empty(0, dtype=int, device=M.device)
@@ -3410,7 +3411,7 @@ def _add_rod_twist_metric_dense(
   # Out:
   h_out: wp.array3d[float],
 ):
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if ctx_done_in[worldid]:
     return
   if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
@@ -3424,7 +3425,8 @@ def _add_rod_twist_metric_dense(
   if scale_f <= 0.0 or nhinge <= 0:
     return
   eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
+  # Each hinge owns one distinct off-diagonal entry of the chain.
+  for hi in range(lane, nhinge, 64):
     kt = flex_bending[b_adr + 1 + types.ROD_HINGE_SIZE * hi + 8]
     if kt <= 0.0:
       continue
@@ -4726,7 +4728,7 @@ def _add_discrete_metric_h(
   if m.nflexrodedge > 0 and _has_passive(m):
     wp.launch(
       _add_rod_twist_metric_dense,
-      dim=(d.nworld, m.nflex),
+      dim=(d.nworld, m.nflex, 64),
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
@@ -4823,13 +4825,16 @@ def use_eff_solve_newton(m: types.Model, d: types.Data) -> bool:
 
 @wp.kernel(module="unique", enable_backward=False)
 def _add_sparse_equalities(
+  # Data in:
   ne_in: wp.array[int],
+  # In:
   rowadr_in: wp.array2d[int],
   rownnz_in: wp.array2d[int],
   colind_in: wp.array3d[int],
   J_in: wp.array3d[float],
   D_in: wp.array2d[float],
   aref_in: wp.array2d[float],
+  # Out:
   h_out: wp.array3d[float],
   rhs_out: wp.array2d[float],
 ):
@@ -4842,11 +4847,12 @@ def _add_sparse_equalities(
   for i in range(start, end):
     r = colind_in[worldid, 0, i]
     value = J_in[worldid, 0, i] * D_in[worldid, row]
-    wp.atomic_add(rhs_out, worldid, r, value * aref_in[worldid, row])
+    # Only used by independent_metric_block, which excludes deterministic solves.
+    wp.atomic_add(rhs_out, worldid, r, value * aref_in[worldid, row])  # kernel_analyzer: ignore[atomic]
     for j in range(start, end):
       c = colind_in[worldid, 0, j]
       if c >= r:
-        wp.atomic_add(h_out, worldid, r, c, value * J_in[worldid, 0, j])
+        wp.atomic_add(h_out, worldid, r, c, value * J_in[worldid, 0, j])  # kernel_analyzer: ignore[atomic]
 
 
 @event_scope
@@ -5212,7 +5218,9 @@ def _update_gradient(m: types.Model, d: types.Data, ctx: SolverContext, compact:
         dim=d.nworld,
         inputs=[m.nv, d.qfrc_smooth, d.qfrc_constraint, d.efc.Ma, ctx.done],
         outputs=[ctx.grad, ctx.grad_dot],
-        block_dim=m.block_dim.update_gradient_grad,
+        block_dim=1024
+        if m.nv >= 4096 and d.qacc.device.is_cuda and not m.opt.deterministic
+        else m.block_dim.update_gradient_grad,
       )
   else:
     wp.launch(
@@ -6198,7 +6206,7 @@ def _solve(m: types.Model, d: types.Data, ctx: SolverContext, compact: bool = Fa
       dim=d.nworld,
       inputs=[m.nv, m.opt.tolerance, m.opt.integrator, ctx.inertia_scale, ctx.grad, ctx.grad_dot, ctx.Mgrad],
       outputs=[ctx.search, ctx.search_dot, ctx.prev_grad, ctx.prev_Mgrad, ctx.done, nsolving],
-      block_dim=m.block_dim.solve_init_search_cg,
+      block_dim=1024 if small is not None else m.block_dim.solve_init_search_cg,
     )
   if m.opt.iterations != 0 and m.opt.graph_conditional:
     # Note: the iteration kernel (indicated by while_body) is repeatedly launched

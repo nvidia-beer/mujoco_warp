@@ -394,7 +394,6 @@ def _flex_edges(
   # Model:
   body_rootid: wp.array[int],
   dof_bodyid: wp.array[int],
-  flex_simple: wp.array[bool],
   flex_vertadr: wp.array[int],
   flex_vertbodyid: wp.array[int],
   flex_edge: wp.array[wp.vec2i],
@@ -403,6 +402,7 @@ def _flex_edges(
   flexedge_J_colind: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   flex_edgeflexid: wp.array[int],
+  flex_simple: wp.array[bool],
   # Data in:
   qvel_in: wp.array2d[float],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -859,7 +859,6 @@ def flex(m: Model, d: Data):
     inputs=[
       m.body_rootid,
       m.dof_bodyid,
-      m.flex_simple,
       m.flex_vertadr,
       m.flex_vertbodyid,
       m.flex_edge,
@@ -868,6 +867,7 @@ def flex(m: Model, d: Data):
       m.flexedge_J_colind,
       m.body_isdofancestor,
       m.flex_edgeflexid,
+      m.flex_simple,
       d.qvel,
       d.subtree_com,
       d.cdof,

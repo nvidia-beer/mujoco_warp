@@ -1978,7 +1978,7 @@ def _rod_pad44(a: wp.mat33) -> wp.mat44:
   return res
 
 
-@wp.kernel
+@wp.kernel(module="unique", enable_backward=False)
 def _eval_rod_chains(
   # Model:
   qpos0: wp.array2d[float],
@@ -2023,13 +2023,14 @@ def _eval_rod_chains(
   Runs once per position state: smooth.flex invalidates flex_rod_chain_valid, and later calls
   return early until it does again.
   """
-  worldid, f = wp.tid()
-  if flex_rod_chain_valid_in[worldid, f]:
+  worldid, f, lane = wp.tid()
+  if wp.tile_sum(wp.tile(int(flex_rod_chain_valid_in[worldid, f])))[0] != 0:
     return
-  flex_rod_chain_valid_out[worldid, f] = True
   z3 = wp.vec3(0.0)
-  flex_rod_chain_ok_out[worldid, f] = False
-  flex_rod_end_torque_out[worldid, f] = wp.spatial_vector(z3, z3)
+  if lane == 0:
+    flex_rod_chain_valid_out[worldid, f] = True
+    flex_rod_chain_ok_out[worldid, f] = False
+    flex_rod_end_torque_out[worldid, f] = wp.spatial_vector(z3, z3)
   if not flex_rod_is_chain[f] or not flex_rod_ref_ok_in[worldid, f]:
     return
 
@@ -2045,6 +2046,27 @@ def _eval_rod_chains(
   padr = flex_plasticadr[f]
   root_clamped = flex_rod_root_clamped[f]
   tail_clamped = flex_rod_tail_clamped[f]
+
+  # With stored frames, transport is independent per edge. Each lane
+  # evaluates just its incoming and outgoing hinges in the same order as
+  # the serial accumulation. No atomics or changes to the rod model.
+  parallel = bool(False)
+  has_ktheta = bool(False)
+  if nedge <= wp.block_dim() and padr >= 0 and not root_clamped and not tail_clamped:
+    valid, _t, _u, _angle = support.rod_temporal_hinge(
+      plastic_in, flexvert_xpos_in, flex_rodedge_vert, worldid, va, padr, eadr, wp.min(lane, nedge - 1)
+    )
+    b = bendingadr + 1 + ROD_HINGE_SIZE * wp.min(lane, nhinge - 1)
+    kb_ok, _kb, _a, _b = _rod_hinge(
+      flexvert_xpos_in[worldid, va + int(flex_bending[b])],
+      flexvert_xpos_in[worldid, va + int(flex_bending[b + 1])],
+      flexvert_xpos_in[worldid, va + int(flex_bending[b + 2])],
+    )
+    twist = flex_bending[b + 5] != 0.0 or flex_bending[b + 6] > 0.0 or flex_bending[b + 9] != 0.0
+    parallel = wp.tile_sum(wp.tile(int(not valid or not kb_ok)))[0] == 0
+    has_ktheta = wp.tile_sum(wp.tile(int(twist)))[0] != 0
+  if lane >= nedge or (not parallel and lane != 0):
+    return
 
   # Pass 1: validate all edge directors, hinge parallel transports, and curvature binormals.
   ok0, _anc_p, _tp_p, t_prev, u_prev, _vp_p, _l_p = support.rod_chain_edge_director(
@@ -2071,8 +2093,7 @@ def _eval_rod_chains(
   if not ok0:
     return
 
-  has_ktheta = bool(False)
-  for h in range(nhinge):
+  for h in range(0 if parallel else nhinge):
     ok1, _anc_c, _tp_c, t_cur, u_cur, _vp_c, _l_c = support.rod_chain_edge_director(
       flex_vertadr,
       flex_plasticadr,
@@ -2117,6 +2138,8 @@ def _eval_rod_chains(
 
   # Pass 2: stream along hinges, writing per-hinge weights and per-edge forces/stiffnesses.
   q0_id = worldid % qpos0.shape[0]
+  first = wp.max(0, lane - 1)
+  end = wp.min(lane + 1, nhinge) if parallel else nhinge
   _ok0, anc0, tp0, t0, u0, v0, l0 = support.rod_chain_edge_director(
     flex_vertadr,
     flex_plasticadr,
@@ -2134,11 +2157,11 @@ def _eval_rod_chains(
     flex_rod_tail_loc_in,
     worldid,
     f,
-    0,
+    first,
     z3,
     z3,
   )
-  jnt0 = flex_rodedge_jnt[eadr + 0]
+  jnt0 = flex_rodedge_jnt[eadr + first]
   theta0 = (qpos_in[worldid, jnt_qposadr[jnt0]] - qpos0[q0_id, jnt_qposadr[jnt0]]) if jnt0 >= 0 else 0.0
   grad0 = float(0.0)
   ktheta0 = float(0.0)
@@ -2146,7 +2169,7 @@ def _eval_rod_chains(
   tau_b0 = z3
   tau_bT = z3
 
-  for h in range(nhinge):
+  for h in range(first, end):
     e1 = h + 1
     _ok1, anc1, tp1, t1, u1, v1, l1 = support.rod_chain_edge_director(
       flex_vertadr,
@@ -2246,9 +2269,10 @@ def _eval_rod_chains(
       keff2 = wp.dot(n_kb, Wd_iso * n_kb)
       Wd_h = keff2 * wp.outer(n_kb, n_kb)
 
-    flex_rodhinge_g_out[worldid, hadr + h] = g_kb
-    flex_rodhinge_Wk_out[worldid, hadr + h] = Wk_h
-    flex_rodhinge_Wd_out[worldid, hadr + h] = Wd_h
+    if h >= lane:
+      flex_rodhinge_g_out[worldid, hadr + h] = g_kb
+      flex_rodhinge_Wk_out[worldid, hadr + h] = Wk_h
+      flex_rodhinge_Wd_out[worldid, hadr + h] = Wd_h
 
     if grad0 != 0.0:
       d0_edge = 1.0 + wp.dot(tp0, t0)
@@ -2258,9 +2282,10 @@ def _eval_rod_chains(
       if h == 0 and root_clamped and d0_edge >= MJ_MINVAL:
         tau_b0 = (-grad0 / d0_edge) * (tp0 + t0)
 
-    flex_rodedge_grad_out[worldid, eadr + h] = grad0
-    flex_rodedge_frc_out[worldid, eadr + h] = ge0
-    flex_rodedge_ktheta_out[worldid, eadr + h] = ktheta0
+    if h >= lane:
+      flex_rodedge_grad_out[worldid, eadr + h] = grad0
+      flex_rodedge_frc_out[worldid, eadr + h] = ge0
+      flex_rodedge_ktheta_out[worldid, eadr + h] = ktheta0
 
     anc0 = anc1
     tp0 = tp1
@@ -2273,6 +2298,10 @@ def _eval_rod_chains(
     ktheta0 = ktheta1
     ge0 = ge1
 
+  if parallel and lane != nhinge:
+    if lane == 0:
+      flex_rod_chain_ok_out[worldid, f] = True
+    return
   if grad0 != 0.0:
     dT_edge = 1.0 + wp.dot(tp0, t0)
     denom_last = l0 * dT_edge
@@ -2284,8 +2313,9 @@ def _eval_rod_chains(
   flex_rodedge_grad_out[worldid, eadr + nhinge] = grad0
   flex_rodedge_frc_out[worldid, eadr + nhinge] = ge0
   flex_rodedge_ktheta_out[worldid, eadr + nhinge] = ktheta0
-  flex_rod_end_torque_out[worldid, f] = wp.spatial_vector(tau_b0, tau_bT)
-  flex_rod_chain_ok_out[worldid, f] = True
+  if not parallel:
+    flex_rod_end_torque_out[worldid, f] = wp.spatial_vector(tau_b0, tau_bT)
+    flex_rod_chain_ok_out[worldid, f] = True
 
 
 def eval_rod_chains(m: Model, d: Data):
@@ -2299,9 +2329,10 @@ def eval_rod_chains(m: Model, d: Data):
   if m.nflexrodedge == 0:
     d.flex_rod_chain_ok.zero_()
     return
-  wp.launch(
+  wp.launch_tiled(
     _eval_rod_chains,
     dim=(d.nworld, m.nflex),
+    block_dim=64,
     inputs=[
       m.qpos0,
       m.jnt_qposadr,
@@ -2649,7 +2680,7 @@ def _flex_hessian_clear(
 
 
 @cache_kernel
-def _flex_hessian_elem(deterministic: bool = False):
+def _flex_hessian_elem(deterministic: bool = False, tet_only: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2699,9 +2730,9 @@ def _flex_hessian_elem(deterministic: bool = False):
       return
 
     local_elemid = elemid - flex_elemadr[f]
-    dim = flex_dim[f]
-    nvrt = dim + 1
-    nedge = 3 if dim == 2 else 6
+    dim = 3 if wp.static(tet_only) else flex_dim[f]
+    nvrt = 4 if wp.static(tet_only) else dim + 1
+    nedge = 6 if wp.static(tet_only) else (3 if dim == 2 else 6)
     elem_data_adr = flex_elemdataadr[f] + local_elemid * nvrt
     vbase = flex_vertadr[f]
     ebase = flex_edgeadr[f]
@@ -2870,7 +2901,8 @@ def flex_hessian(m: Model, d: Data):
   if m.nflexelem > 0:
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
-      _flex_hessian_elem(det_atomics),
+      # _flex_hessian_active excludes rods before indexing tetrahedra.
+      _flex_hessian_elem(det_atomics, m.has_3d_flex and not m.has_2d_flex),
       dim=(d.nworld, m.nflexelem),
       inputs=[
         m.flex_dim,
@@ -3599,7 +3631,7 @@ def flex_rod_mul(
 
 
 @cache_kernel
-def _flex_elasticity(deterministic: bool = False):
+def _flex_elasticity(deterministic: bool = False, tet_only: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -3662,9 +3694,9 @@ def _flex_elasticity(deterministic: bool = False):
     if dsbl_spring and kD == 0.0:
       return
 
-    dim = flex_dim[f]
-    nvert = dim + 1
-    nedge = 3 if dim == 2 else 6
+    dim = 3 if wp.static(tet_only) else flex_dim[f]
+    nvert = 4 if wp.static(tet_only) else dim + 1
+    nedge = 6 if wp.static(tet_only) else (3 if dim == 2 else 6)
 
     stiffness_adr = stiffness_adr_base + local_elemid * (FLEX_STIFFNESS_3D if dim == 3 else 21)
     snh = dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
@@ -5559,7 +5591,7 @@ def _eff_contact_force(max_dof: int, deterministic: bool = False):
 
 
 @event_scope
-def passive(m: Model, d: Data):
+def passive(m: Model, d: Data, *, flex_prepared: bool = False):
   """Adds all passive forces."""
   dsbl_spring = m.opt.disableflags & DisableBit.SPRING
   dsbl_damper = m.opt.disableflags & DisableBit.DAMPER
@@ -5657,7 +5689,8 @@ def passive(m: Model, d: Data):
       ],
     )
     if m.nflexrodhinge > 0:
-      eval_rod_chains(m, d)
+      if not flex_prepared or not m.nflexrodedge:
+        eval_rod_chains(m, d)
       wp.launch(
         _flex_rod_bending(m.nv if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nflexrodhinge),
@@ -5706,7 +5739,7 @@ def passive(m: Model, d: Data):
 
   if not dsbl_spring or not dsbl_damper:
     wp.launch(
-      _flex_elasticity(det_atomics),
+      _flex_elasticity(det_atomics, m.tet_only_elasticity),
       dim=(d.nworld, m.nflexelem),
       inputs=[
         m.opt.timestep,
@@ -5873,7 +5906,8 @@ def passive(m: Model, d: Data):
     if not dsbl_damper:
       support.apply_ft(m, d, flex_damper_body_force, d.qfrc_damper, True)
     if m.has_flex_snh and not dsbl_damper:
-      flex_hessian(m, d)
+      if not flex_prepared:
+        flex_hessian(m, d)
       flex_stretch_mul(
         m,
         d,

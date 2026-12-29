@@ -562,7 +562,7 @@ def _next_rod_twist(enable_sleep: bool = False):
     plastic_out: wp.array2d[float],
   ):
     """Carries per-edge (t_e, u_e) reference directors and unwrapped dpsi_h of 1D DER rods."""
-    worldid, flexid = wp.tid()
+    worldid, flexid, lane = wp.tid()
     if not flex_rod_is_chain[flexid] or not flex_rod_ref_ok_in[worldid, flexid]:
       return
     padr = flex_plasticadr[flexid]
@@ -575,6 +575,25 @@ def _next_rod_twist(enable_sleep: bool = False):
     if wp.static(enable_sleep):
       if not flex_awake_in[worldid, flexid]:
         return
+
+    # The reduction completes every read of the old directors before any
+    # lane overwrites them. Keep the streaming fallback for unseeded rods.
+    if nedge <= wp.block_dim() and not flex_rod_root_clamped[flexid] and not flex_rod_tail_clamped[flexid]:
+      valid, tangent, director, angle = support.rod_temporal_hinge(
+        plastic_in, flexvert_xpos_in, flex_rodedge_vert, worldid, flex_vertadr[flexid], padr, eadr, wp.min(lane, nedge - 1)
+      )
+      if wp.tile_sum(wp.tile(int(not valid)))[0] == 0:
+        if lane < nedge:
+          if lane > 0:
+            index = padr + 6 * nedge + lane - 1
+            jump = angle - plastic_in[worldid, index]
+            plastic_out[worldid, index] = angle - 2.0 * wp.pi * wp.round(jump / (2.0 * wp.pi))
+          for j in range(3):
+            plastic_out[worldid, padr + 6 * lane + j] = tangent[j]
+            plastic_out[worldid, padr + 6 * lane + 3 + j] = director[j]
+        return
+    if lane != 0:
+      return
 
     # Validate all edges and hinge parallel transports before mutating plastic_out.
     z3 = wp.vec3(0.0)
@@ -1504,9 +1523,10 @@ def _advance(
 
   # carry the twist reference of 1D rods to the configuration of this step (flexvert_xpos)
   if m.nplastic > 0 and m.nflexrodedge > 0:
-    wp.launch(
+    wp.launch_tiled(
       _next_rod_twist(sleep_enabled),
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.flex_vertadr,
         m.flex_plasticadr,
@@ -2841,7 +2861,9 @@ def _launch_discrete_free_gyro(m: Model, d: Data, out: wp.array2d[float], qacc: 
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
       m.nactuator,
-      m.nflex,
+      # _constraint_prefix proves the final flex consists entirely of
+      # independent three-DOF trees. None can belong to a free joint.
+      m.nflex - int(0 < m.efm_constraint_nv < m.nv),
       m.ntendon,
       m.opt.timestep,
       m.opt.enableflags,
@@ -3133,11 +3155,15 @@ def _tendon_velocity(
 
 
 @event_scope
-def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip_com_vel: bool = False):
+def fwd_velocity(
+  m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip_com_vel: bool = False, *, flex_prepared: bool = False
+):
   """Velocity-dependent computations.
 
   ``skip_com_vel`` reuses velocity kinematics prepared for connect/weld targets by
   ``fwd_position``. Keep it false when equality waking may have changed the active trees.
+  ``flex_prepared`` means the immediately preceding discrete position pass built
+  the flex Hessian and rod frames for this same configuration.
   """
   wp.launch(
     _actuator_velocity,
@@ -3155,11 +3181,11 @@ def fwd_velocity(m: Model, d: Data, cfrc_int_in: Optional[wp.array] = None, skip
 
   if not skip_com_vel:
     smooth.com_vel(m, d)
-  passive.passive(m, d)
+  passive.passive(m, d, flex_prepared=flex_prepared)
   smooth.rne(m, d, cfrc_int_in=cfrc_int_in)
   smooth.tendon_bias(m, d, d.qfrc_bias)
   if m.opt.integrator == IntegratorType.DISCRETE:
-    derivative.eff_shift(m, d)
+    derivative.eff_shift(m, d, flex_prepared=flex_prepared)
 
 
 @wp.kernel
@@ -3948,7 +3974,12 @@ def _forward(m: Model, d: Data, skip_sensor: bool = False):
     sensor.sensor_pos(m, d)
   _energy_pos(m, d, skip_sensor)
 
-  fwd_velocity(m, d, skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP))
+  fwd_velocity(
+    m,
+    d,
+    skip_com_vel=needs_eq_com_vel(m) and not bool(m.opt.enableflags & EnableBit.SLEEP),
+    flex_prepared=m.opt.integrator == IntegratorType.DISCRETE and not m.nsensor and not m.callback.passive,
+  )
   if not skip_sensor:
     sensor.sensor_vel(m, d)
   _energy_vel(m, d, skip_sensor)

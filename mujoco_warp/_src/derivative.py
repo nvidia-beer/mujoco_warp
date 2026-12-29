@@ -2017,13 +2017,13 @@ def _eff_rod_ktheta_stiff(
   efm_diag_out: wp.array2d[float],
 ):
   """Adds 1D DER rod twist-angle bending stiffness h*ktheta to efm_diag."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if flex_rigid[flexid] or not flex_rod_has_twist[flexid] or not flex_rod_chain_ok_in[worldid, flexid]:
     return
   h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
   eadr = flex_rod_edgeadr[flexid]
   nedge = flex_rod_edgenum[flexid]
-  for e in range(nedge):
+  for e in range(lane, nedge, 64):
     jnt = flex_rodedge_jnt[eadr + e]
     if jnt >= 0:
       efm_diag_out[worldid, jnt_dofadr[jnt]] += h_dt * flex_rodedge_ktheta_in[worldid, eadr + e]
@@ -2048,7 +2048,7 @@ def _eff_rod_twist_shift(
   efm_c_out: wp.array2d[float],
 ):
   """Applies 1D DER rod torsional coupling velocity shift -h*2*kt*(qvel[dof1] - qvel[dof0])."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if (opt_disableflags & DisableBit.SPRING) != 0:
     return
   if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
@@ -2057,23 +2057,21 @@ def _eff_rod_twist_shift(
   b_adr = flex_bendingadr[flexid]
   nhinge = int(flex_bending[b_adr])
   eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
-    kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
-    if kt <= 0.0:
+  # Gather into the owning edge, in hinge order, like _eff_mul_add_rod_twist.
+  for e in range(lane, flex_rod_edgenum[flexid], 64):
+    joint = flex_rodedge_jnt[eadr + e]
+    if joint < 0:
       continue
-    jnt0 = flex_rodedge_jnt[eadr + hi]
-    jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-    dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-    dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-    if dof0 < 0 and dof1 < 0:
-      continue
-    w0 = qvel_in[worldid, dof0] if dof0 >= 0 else 0.0
-    w1 = qvel_in[worldid, dof1] if dof1 >= 0 else 0.0
-    ckv = h_dt * 2.0 * kt * (w1 - w0)
-    if dof1 >= 0:
-      efm_c_out[worldid, dof1] -= ckv
-    if dof0 >= 0:
-      efm_c_out[worldid, dof0] += ckv
+    dof = jnt_dofadr[joint]
+    value = qvel_in[worldid, dof]
+    result = efm_c_out[worldid, dof]
+    for hi in range(wp.max(0, e - 1), wp.min(nhinge, e + 1)):
+      kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
+      if kt > 0.0:
+        other = flex_rodedge_jnt[eadr + 2 * hi + 1 - e]
+        neighbour = qvel_in[worldid, jnt_dofadr[other]] if other >= 0 else 0.0
+        result += h_dt * 2.0 * kt * (neighbour - value)
+    efm_c_out[worldid, dof] = result
 
 
 @wp.kernel
@@ -2096,7 +2094,7 @@ def _eff_add_rod_twist_qH_diag(
   qH_out: wp.array2d[float],
 ):
   """Adds 1D DER rod torsional coupling diagonals to qH."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
     return
   h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
@@ -2108,21 +2106,18 @@ def _eff_add_rod_twist_qH_diag(
   if scale_f <= 0.0 or nhinge <= 0:
     return
   eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
-    kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
-    if kt <= 0.0:
+  for e in range(lane, flex_rod_edgenum[flexid], 64):
+    joint = flex_rodedge_jnt[eadr + e]
+    if joint < 0:
       continue
-    jnt0 = flex_rodedge_jnt[eadr + hi]
-    jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-    dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-    dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-    if dof0 < 0 and dof1 < 0:
-      continue
-    scale = scale_f * 2.0 * kt
-    if dof0 >= 0:
-      qH_out[worldid, M_rowadr[dof0] + M_rownnz[dof0] - 1] += scale
-    if dof1 >= 0:
-      qH_out[worldid, M_rowadr[dof1] + M_rownnz[dof1] - 1] += scale
+    dof = jnt_dofadr[joint]
+    adr = M_rowadr[dof] + M_rownnz[dof] - 1
+    diag = qH_out[worldid, adr]
+    for hi in range(wp.max(0, e - 1), wp.min(nhinge, e + 1)):
+      kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
+      if kt > 0.0:
+        diag += scale_f * 2.0 * kt
+    qH_out[worldid, adr] = diag
 
 
 @cache_kernel
@@ -2859,10 +2854,13 @@ def _eff_mul_diag(check_skip: bool):
 
 @wp.kernel(module="unique", enable_backward=False)
 def _pack_stiffness_xyz(
+  # Model:
   efm_K_rownnz: wp.array[int],
   efm_K_rowadr: wp.array[int],
   efm_K_colind: wp.array[int],
+  # Data in:
   efm_K_val_in: wp.array2d[float],
+  # Out:
   packed_out: wp.array3d[wp.vec4],
   counts_out: wp.array2d[int],
 ):
@@ -2881,6 +2879,83 @@ def _pack_stiffness_xyz(
     )
     count += 1
   counts_out[worldid, row] = count
+
+
+@wp.func
+def _packed_row(
+  # In:
+  worldid: int,
+  row: int,
+  k_rownnz: wp.array[int],
+  k_rowadr: wp.array[int],
+  k_colind: wp.array[int],
+  diag: wp.array2d[float],
+  k_val: wp.array2d[float],
+  vec: wp.array2d[float],
+  packed: wp.array3d[wp.vec4],
+  counts: wp.array2d[int],
+):
+  s = diag[worldid, row] * vec[worldid, row]
+  count = counts[worldid, row]
+  for group in range(count // 4):
+    for slot in range(4):
+      v = packed[worldid, 4 * group + slot, row]
+      c = int(v[3])
+      s += v[0] * vec[worldid, c]
+      s += v[1] * vec[worldid, c + 1]
+      s += v[2] * vec[worldid, c + 2]
+  for j in range(4 * (count // 4), count):
+    v = packed[worldid, j, row]
+    c = int(v[3])
+    s += v[0] * vec[worldid, c]
+    s += v[1] * vec[worldid, c + 1]
+    s += v[2] * vec[worldid, c + 2]
+  if k_rownnz[row] > 3 * count:
+    start = k_rowadr[row]
+    for i in range(3 * count, k_rownnz[row]):
+      s += k_val[worldid, start + i] * vec[worldid, k_colind[start + i]]
+  return s
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pcg_xyz_product(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # Data in:
+  M_in: wp.array2d[float],
+  efm_diag_in: wp.array2d[float],
+  efm_K_val_in: wp.array2d[float],
+  # In:
+  first: int,
+  p_in: wp.array2d[float],
+  done_in: wp.array[bool],
+  packed_in: wp.array3d[wp.vec4],
+  counts_in: wp.array2d[int],
+  # Out:
+  ap_out: wp.array2d[float],
+  pap_out: wp.array2d[float],
+):
+  """With a diagonal mass and only assembled flex terms, compute Ap and p'Ap together."""
+  w, block, lane = wp.tid()
+  if done_in[w]:
+    return
+  acc = float(0.0)
+  width = wp.block_dim()
+  for i in range(block * width + lane, p_in.shape[1], width * pap_out.shape[1]):
+    if i < first:
+      # The independent leading block has a zero RHS and its own direct solve.
+      ap_out[w, i] = 0.0
+    else:
+      p = p_in[w, i]
+      s = _packed_row(w, i, efm_K_rownnz, efm_K_rowadr, efm_K_colind, efm_diag_in, efm_K_val_in, p_in, packed_in, counts_in)
+      ap = M_in[w, i] * p + s
+      ap_out[w, i] = ap
+      acc += p * ap
+  total = wp.tile_sum(wp.tile(acc))[0]
+  if lane == 0:
+    pap_out[w, block] = total
 
 
 @cache_kernel
@@ -2906,21 +2981,14 @@ def _eff_mul_diag_and_csr(check_skip: bool, packed: bool):
     if wp.static(check_skip):
       if skip_in[worldid]:
         return
-    s = efm_diag_in[worldid, dofid] * vec_in[worldid, dofid]
-    first = int(0)
     if wp.static(packed):
-      count = counts_in[worldid, dofid]
-      for j in range(count):
-        v = packed_in[worldid, j, dofid]
-        c = int(v[3])
-        s += v[0] * vec_in[worldid, c]
-        s += v[1] * vec_in[worldid, c + 1]
-        s += v[2] * vec_in[worldid, c + 2]
-      first = 3 * count
-    rownnz = efm_K_rownnz[dofid]
-    if rownnz > first:
+      s = _packed_row(
+        worldid, dofid, efm_K_rownnz, efm_K_rowadr, efm_K_colind, efm_diag_in, efm_K_val_in, vec_in, packed_in, counts_in
+      )
+    else:
+      s = efm_diag_in[worldid, dofid] * vec_in[worldid, dofid]
       rowadr = efm_K_rowadr[dofid]
-      for j in range(first, rownnz):
+      for j in range(efm_K_rownnz[dofid]):
         adr = rowadr + j
         col = efm_K_colind[adr]
         s += efm_K_val_in[worldid, adr] * vec_in[worldid, col]
@@ -3054,6 +3122,70 @@ def _find_csr_col(rowadr: int, rownnz: int, target_col: int, colind: wp.array[in
   return -1
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _xyz_block_addresses(
+  # Model:
+  body_weldid: wp.array[int],
+  body_dofnum: wp.array[int],
+  body_dofadr: wp.array[int],
+  flex_vertadr: wp.array[int],
+  flex_vertbodyid: wp.array[int],
+  flex_edge: wp.array[wp.vec2i],
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  flex_edgeflexid: wp.array[int],
+  # Out:
+  addresses_out: wp.array[wp.vec3i],
+):
+  # Two directed blocks per edge, then one diagonal block per vertex.
+  slot = wp.tid()
+  addresses_out[slot] = wp.vec3i(-1)
+  i = slot - 2 * flex_edge.shape[0]
+  j = i
+  if i < 0:
+    edge = slot // 2
+    f = flex_edgeflexid[edge]
+    if f < 0:
+      return
+    i = flex_vertadr[f] + flex_edge[edge][slot % 2]
+    j = flex_vertadr[f] + flex_edge[edge][1 - slot % 2]
+  bi = flex_vertbodyid[i]
+  bj = flex_vertbodyid[j]
+  if bi < 0 or bj < 0:
+    return
+  bi = body_weldid[bi]
+  bj = body_weldid[bj]
+  if body_dofnum[bi] != 3 or body_dofnum[bj] != 3:
+    return
+  offsets = wp.vec3i()
+  for r in range(3):
+    row = body_dofadr[bi] + r
+    offsets[r] = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], body_dofadr[bj], efm_K_colind)
+  addresses_out[slot] = offsets
+
+
+def index_xyz_blocks(m: Model):
+  """The sparsity stays fixed between edits; only the block values change each step."""
+  wp.launch(
+    _xyz_block_addresses,
+    dim=m.efm_K_blockadr.size,
+    inputs=[
+      m.body_weldid,
+      m.body_dofnum,
+      m.body_dofadr,
+      m.flex_vertadr,
+      m.flex_vertbodyid,
+      m.flex_edge,
+      m.efm_K_rownnz,
+      m.efm_K_rowadr,
+      m.efm_K_colind,
+      m.flex_edgeflexid,
+    ],
+    outputs=[m.efm_K_blockadr],
+  )
+
+
 @cache_kernel
 def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -3081,6 +3213,7 @@ def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, determinis
     efm_K_rownnz: wp.array[int],
     efm_K_rowadr: wp.array[int],
     efm_K_colind: wp.array[int],
+    efm_K_blockadr: wp.array[wp.vec3i],
     flex_vertflexid: wp.array[int],
     flex_simple: wp.array[bool],
     # Data in:
@@ -3152,9 +3285,14 @@ def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, determinis
       R_bi = math.quat_to_mat(xquat_in[worldid, bi])
       blkd = scale * (wp.transpose(R_bi) * block * R_bi)
 
+      base = efm_K_blockadr.shape[0] - flex_vertbodyid.shape[0]
       for r in range(3):
         row = dof_i + r
-        idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_i, efm_K_colind)
+        idx = (
+          efm_K_blockadr[base + vertid][r]
+          if efm_K_blockadr
+          else _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_i, efm_K_colind)
+        )
         if idx >= 0:
           for c in range(3):
             wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
@@ -3191,6 +3329,7 @@ def _eff_flex_stretch_stiff_edge(general_csr: bool, max_records: int, determinis
     efm_K_rownnz: wp.array[int],
     efm_K_rowadr: wp.array[int],
     efm_K_colind: wp.array[int],
+    efm_K_blockadr: wp.array[wp.vec3i],
     flex_edgeflexid: wp.array[int],
     flex_simple: wp.array[bool],
     # Data in:
@@ -3271,7 +3410,11 @@ def _eff_flex_stretch_stiff_edge(general_csr: bool, max_records: int, determinis
 
       for r in range(3):
         row = dof_i + r
-        idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_j, efm_K_colind)
+        idx = (
+          efm_K_blockadr[2 * edgeid + side][r]
+          if efm_K_blockadr
+          else _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_j, efm_K_colind)
+        )
         if idx >= 0:
           for c in range(3):
             wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
@@ -4348,6 +4491,7 @@ def _pcg_init_tiled(
   nv: int,
   nactuator: int,
   ntendon: int,
+  opt_tolerance: wp.array[float],
   opt_enableflags: int,
   dof_treeid: wp.array[int],
   # Data in:
@@ -4360,6 +4504,9 @@ def _pcg_init_tiled(
   flex_any: bool,
   tendon_any: bool,
   actuator_any: bool,
+  warm_in: wp.array2d[float],
+  warm_product_in: wp.array2d[float],
+  diag_inv_in: wp.array2d[float],
   # Data out:
   qacc_out: wp.array2d[float],
   # Out:
@@ -4403,27 +4550,67 @@ def _pcg_init_tiled(
 
   local_bn = float(0.0)
   local_rz = float(0.0)
+  local_rr = float(0.0)
+  scale = float(0.0)
+  if warm_product_in:
+    # Minimize ||b - scale * A x_prev||. Keep the zero start unless
+    # the projected residual norm is less than a quarter of ||b||.
+    ba = float(0.0)
+    aa = float(0.0)
+    bb = float(0.0)
+    for i in range(tid, nv, BLOCK_DIM):
+      b0 = rhs_in[worldid, i]
+      a0 = warm_product_in[worldid, i]
+      ba += b0 * a0
+      aa += a0 * a0
+      bb += b0 * b0
+    ba_sum = wp.tile_sum(wp.tile(ba))[0]
+    aa_sum = wp.tile_sum(wp.tile(aa))[0]
+    bb_sum = wp.tile_sum(wp.tile(bb))[0]
+    if (
+      wp.isfinite(aa_sum)
+      and wp.isfinite(ba_sum)
+      and aa_sum > MJ_MINVAL
+      and bb_sum > MJ_MINVAL
+      and ba_sum * ba_sum > (15.0 / 16.0) * aa_sum * bb_sum
+    ):
+      scale = ba_sum / aa_sum
   for dofid in range(tid, nv, BLOCK_DIM):
     b = rhs_in[worldid, dofid]
-    z = z0_in[worldid, dofid]
-    if sleep_enabled and tree_awake_in[worldid, dof_treeid[dofid]] == 0:
+    asleep = sleep_enabled and tree_awake_in[worldid, dof_treeid[dofid]] == 0
+    if asleep:
       b = 0.0
-      z = 0.0
+    local_bn += b * b
+    seed = float(0.0)
+    if warm_product_in:
+      if scale != 0.0:
+        seed = scale * warm_in[worldid, dofid]
+        b -= scale * warm_product_in[worldid, dofid]
+      local_rr += b * b
+      z = diag_inv_in[worldid, dofid] * b
+    else:
+      z = z0_in[worldid, dofid]
+      if asleep:
+        z = 0.0
     efm_r_out[worldid, dofid] = b
     efm_p_out[worldid, dofid] = z
-    qacc_out[worldid, dofid] = 0.0
-    local_bn += b * b
+    qacc_out[worldid, dofid] = seed
     local_rz += b * z
 
   bn_tile = wp.tile(local_bn, preserve_type=True)
   bn_sum = wp.tile_reduce(wp.add, bn_tile)
   rz_tile = wp.tile(local_rz, preserve_type=True)
   rz_sum = wp.tile_reduce(wp.add, rz_tile)
+  converged = bool(False)
+  if warm_product_in:
+    rr = wp.tile_sum(wp.tile(local_rr))[0]
+    tol = wp.max(opt_tolerance[worldid % opt_tolerance.shape[0]], 1e-5)
+    converged = rr < tol * tol * bn_sum[0]
   if tid == 0:
     bn = bn_sum[0]
     efm_bn_out[worldid] = bn
     efm_rz_out[worldid] = rz_sum[0]
-    done = bn <= MJ_MINVAL
+    done = bn <= MJ_MINVAL or converged
     efm_done_out[worldid] = done
     if done:
       wp.atomic_sub(efm_nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
@@ -4532,9 +4719,11 @@ def _pcg_beta_and_p_update_tiled(
 
 @wp.kernel(module="unique", enable_backward=False)
 def _pcg_dot_blocks(
+  # In:
   a_in: wp.array2d[float],
   b_in: wp.array2d[float],
   done_in: wp.array[bool],
+  # Out:
   sums_out: wp.array2d[float],
 ):
   """Partition a large world across blocks instead of walking all DOFs on one SM."""
@@ -4562,6 +4751,7 @@ def _pcg_sum_blocks(sums: wp.array2d[float], worldid: int, lane: int):
 
 @wp.kernel(module="unique", enable_backward=False)
 def _pcg_step_blocks(
+  # In:
   p_in: wp.array2d[float],
   ap_in: wp.array2d[float],
   rz_in: wp.array[float],
@@ -4569,19 +4759,26 @@ def _pcg_step_blocks(
   done_in: wp.array[bool],
   compact_from: int,
   diag_inv_in: wp.array2d[float],
+  # Data out:
   qacc_out: wp.array2d[float],
+  # Out:
   r_out: wp.array2d[float],
   rr_out: wp.array2d[float],
   z_out: wp.array2d[float],
   rz_partial_out: wp.array2d[float],
+  previous_rz_out: wp.array[float],
 ):
   worldid, block, lane = wp.tid()
   if done_in[worldid]:
     return
   pap = _pcg_sum_blocks(pap_in, worldid, lane)
+  if previous_rz_out and block == 0 and lane == 0:
+    previous_rz_out[worldid] = rz_in[worldid]
   if pap <= 0.0:
     if lane == 0:
       rr_out[worldid, block] = 0.0
+      if rz_partial_out:
+        rz_partial_out[worldid, block] = 0.0
     return
   alpha = rz_in[worldid] / pap
   width = wp.block_dim()
@@ -4609,10 +4806,53 @@ def _pcg_step_blocks(
 
 
 @wp.kernel(module="unique", enable_backward=False)
-def _pcg_check_blocks(
+def _pcg_xyz_direction(
+  # Model:
   opt_tolerance: wp.array[float],
+  # In:
   bn_in: wp.array[float],
   rr_in: wp.array2d[float],
+  rz_partial_in: wp.array2d[float],
+  z_in: wp.array2d[float],
+  previous_rz_in: wp.array[float],
+  max_iter: int,
+  # Out:
+  p_out: wp.array2d[float],
+  rz_out: wp.array[float],
+  done_out: wp.array[bool],
+  nsolving_out: wp.array[int],
+  iter_out: wp.array[int],
+):
+  # In a paired launch the product and step skip converged worlds, leaving
+  # the same converged residual. Only the flag's owner reads it here.
+  w, block, lane = wp.tid()
+  rr = _pcg_sum_blocks(rr_in, w, lane)
+  rz = _pcg_sum_blocks(rz_partial_in, w, lane)
+  tol = wp.max(opt_tolerance[w % opt_tolerance.shape[0]], 1e-5)
+  converged = rr < tol * tol * bn_in[w]
+  if block == 0 and lane == 0:
+    if not done_out[w]:
+      it = iter_out[0] + 1
+      iter_out[0] = it
+      rz_out[w] = rz
+      done_out[w] = converged
+      if converged or it >= max_iter:
+        nsolving_out[0] = 0
+  if not converged:
+    beta = math.safe_div(rz, previous_rz_in[w])
+    width = wp.block_dim()
+    for i in range(block * width + lane, p_out.shape[1], width * rr_in.shape[1]):
+      p_out[w, i] = z_in[w, i] + beta * p_out[w, i]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pcg_check_blocks(
+  # Model:
+  opt_tolerance: wp.array[float],
+  # In:
+  bn_in: wp.array[float],
+  rr_in: wp.array2d[float],
+  # Out:
   done_out: wp.array[bool],
   nsolving_out: wp.array[int],
 ):
@@ -4628,9 +4868,11 @@ def _pcg_check_blocks(
 
 @wp.kernel(module="unique", enable_backward=False)
 def _pcg_beta_blocks(
+  # In:
   rz_partial_in: wp.array2d[float],
   done_in: wp.array[bool],
   max_iter: int,
+  # Out:
   rz_out: wp.array[float],
   beta_out: wp.array[float],
   nsolving_out: wp.array[int],
@@ -4652,9 +4894,11 @@ def _pcg_beta_blocks(
 
 @wp.kernel(module="unique", enable_backward=False)
 def _pcg_direction(
+  # In:
   z_in: wp.array2d[float],
   beta_in: wp.array[float],
   done_in: wp.array[bool],
+  # Out:
   p_out: wp.array2d[float],
 ):
   worldid, i = wp.tid()
@@ -4822,6 +5066,7 @@ def eff_build(m: Model, d: Data):
         m.efm_K_rownnz,
         m.efm_K_rowadr,
         m.efm_K_colind,
+        m.efm_K_blockadr if m.efm_K_blockadr.size else None,
         m.flex_vertflexid,
         m.flex_simple,
         d.xquat,
@@ -4856,6 +5101,7 @@ def eff_build(m: Model, d: Data):
         m.efm_K_rownnz,
         m.efm_K_rowadr,
         m.efm_K_colind,
+        m.efm_K_blockadr if m.efm_K_blockadr.size else None,
         m.flex_edgeflexid,
         m.flex_simple,
         d.xquat,
@@ -4974,7 +5220,7 @@ def eff_build(m: Model, d: Data):
 
 
 @event_scope
-def eff_shift(m: Model, d: Data):
+def eff_shift(m: Model, d: Data, *, flex_prepared: bool = False):
   """Refreshes velocity-stage terms and computes the smooth force shift c = -h*K*v."""
   if m.opt.integrator != IntegratorType.DISCRETE:
     return
@@ -5004,7 +5250,7 @@ def eff_shift(m: Model, d: Data):
   if m.nflexrodedge > 0 and not (m.opt.disableflags & DisableBit.SPRING):
     wp.launch(
       _eff_rod_ktheta_stiff,
-      dim=(d.nworld, m.nflex),
+      dim=(d.nworld, m.nflex, 64),
       inputs=[
         m.opt.timestep,
         m.jnt_dofadr,
@@ -5070,14 +5316,15 @@ def eff_shift(m: Model, d: Data):
   )
 
   if not (m.opt.disableflags & DisableBit.SPRING):
-    passive.flex_hessian(m, d)
+    if not flex_prepared:
+      passive.flex_hessian(m, d)
     passive.flex_bend_mul(m, d, d.efm_c, d.qvel, s1_in=-1.0, s2_in=0.0, use_timestep=True, non_simple_only=False)
     passive.flex_rod_mul(m, d, d.efm_c, d.qvel, s1_in=-1.0, s2_in=0.0, use_timestep=True, non_simple_only=False)
     passive.flex_stretch_mul(m, d, d.efm_c, d.qvel, s1_in=-1.0, s2_in=0.0, use_timestep=True, non_simple_only=False)
     if m.nflexrodedge > 0:
       wp.launch(
         _eff_rod_twist_shift,
-        dim=(d.nworld, m.nflex),
+        dim=(d.nworld, m.nflex, 64),
         inputs=[
           m.opt.timestep,
           m.opt.disableflags,
@@ -5319,7 +5566,7 @@ def eff_actuation(m: Model, d: Data):
   if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
     wp.launch(
       _eff_add_rod_twist_qH_diag,
-      dim=(d.nworld, m.nflex),
+      dim=(d.nworld, m.nflex, 64),
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
@@ -6190,15 +6437,12 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   # large single scene, distribute each vector operation across the GPU.
   parallel = m.nv >= 4096 and d.nworld <= 8 and qacc.device.is_cuda and not m.opt.deterministic
   packed_k = None
+  xyz = False
   if parallel:
     width = 256
     grid = (d.nworld, min(width, (m.nv + width - 1) // width))
     partial = wp.empty(grid, dtype=float)
     rr = wp.empty(grid, dtype=float)
-    fuse_diag = compact_from >= 0 and m.callback.eff_preconditioner is None
-    # Each block needs the complete pᵀAp reduction, so don't overwrite it with rᵀz.
-    rz_partial = wp.empty(grid, dtype=float) if fuse_diag else partial
-    beta = wp.empty(d.nworld, dtype=float)
     # One FP32 lane stores the first column index exactly for nv <= 2**24.
     # Bound scratch by a constant multiple of the existing sparse storage.
     if m.nv <= 2**24 and m.nefmK >= 12 * m.nv and max_it >= 8:
@@ -6210,6 +6454,31 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
         inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val],
         outputs=list(packed_k),
       )
+    # _constraint_prefix certifies the same diagonal mass layout for the
+    # trailing solid as for a bare XYZ flex. Keep global K indices in both.
+    bare = m.nflex == 1 and m.nflexvert * 3 == m.nv
+    tail = 0 < compact_from == m.efm_constraint_nv < m.nv
+    xyz = (
+      packed_k is not None
+      and d.nworld == 1
+      and m.opt.graph_conditional
+      and m.is_sparse
+      and m.nC == m.nv
+      and (bare or tail)
+      and m.has_flex_snh
+      and not m.has_non_simple_flex
+      and m.flex_interp_assemblable
+      and not (m.efm_chol_active or m.efm0_active)
+      and not (m.nactuator or m.ntendon or m.has_fluid or passive.flex_passive_contact(m))
+      and not (m.opt.enableflags & EnableBit.SLEEP)
+      and m.callback.eff_preconditioner is None
+    )
+    if xyz and bare:
+      compact_from = 0
+    fuse_diag = compact_from >= 0 and m.callback.eff_preconditioner is None
+    # Each block needs the complete pᵀAp reduction, so don't overwrite it with rᵀz.
+    rz_partial = wp.empty(grid, dtype=float) if fuse_diag else partial
+    beta = wp.empty(d.nworld, dtype=float)
 
   def _base(out, vec, skip):
     eff_prec(m, d, out, vec, x_scratch=solve_ld_scratch, skip=skip, chol_scratch=chol_scratch)
@@ -6221,7 +6490,11 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
   if m.callback.eff_preconditioner is not None and m.opt.iterations > 0:
     precondition = m.callback.eff_preconditioner(m, d, rhs, _mul, _base)
 
-  precondition(efm_z, rhs, None)
+  warm = xyz and qfrc is None and qacc is d.qacc_smooth and not (m.opt.disableflags & DisableBit.WARMSTART)
+  if warm:
+    _mul(efm_Ap, d.qacc_warmstart)
+  else:
+    precondition(efm_z, rhs, None)
   wp.launch_tiled(
     _pcg_init_tiled,
     dim=d.nworld,
@@ -6229,6 +6502,7 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
       m.nv,
       m.nactuator,
       m.ntendon,
+      m.opt.tolerance,
       m.opt.enableflags,
       m.dof_treeid,
       d.tree_awake,
@@ -6239,22 +6513,55 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
       has_flex_any,
       has_efm_tendon,
       has_efm_actuator,
+      d.qacc_warmstart if warm else None,
+      efm_Ap if warm else None,
+      d.qHDiagInv if warm else None,
     ],
     outputs=[qacc, efm_r, efm_p, efm_rz, efm_bn, efm_done, efm_nsolving],
     block_dim=1024 if parallel else m.block_dim.eff_pcg,
   )
 
   def _pcg_iteration():
-    eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch, packed_k=packed_k)
+    if xyz:
+      wp.launch_tiled(
+        _pcg_xyz_product,
+        dim=grid,
+        inputs=[
+          m.efm_K_rownnz,
+          m.efm_K_rowadr,
+          m.efm_K_colind,
+          d.M,
+          d.efm_diag,
+          d.efm_K_val,
+          compact_from,
+          efm_p,
+          efm_done,
+          *packed_k,
+        ],
+        outputs=[efm_Ap, partial],
+        block_dim=width,
+      )
+    else:
+      eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch, packed_k=packed_k)
     if parallel:
-      wp.launch_tiled(_pcg_dot_blocks, dim=grid, inputs=[efm_p, efm_Ap, efm_done], outputs=[partial], block_dim=width)
+      if not xyz:
+        wp.launch_tiled(_pcg_dot_blocks, dim=grid, inputs=[efm_p, efm_Ap, efm_done], outputs=[partial], block_dim=width)
       wp.launch_tiled(
         _pcg_step_blocks,
         dim=grid,
         inputs=[efm_p, efm_Ap, efm_rz, partial, efm_done, compact_from, d.qHDiagInv if fuse_diag else None],
-        outputs=[qacc, efm_r, rr, efm_z, rz_partial if fuse_diag else None],
+        outputs=[qacc, efm_r, rr, efm_z, rz_partial if fuse_diag else None, beta if xyz else None],
         block_dim=width,
       )
+      if xyz:
+        wp.launch_tiled(
+          _pcg_xyz_direction,
+          dim=grid,
+          inputs=[m.opt.tolerance, efm_bn, rr, rz_partial, efm_z, beta, max_it],
+          outputs=[efm_p, efm_rz, efm_done, efm_nsolving, efm_iter],
+          block_dim=width,
+        )
+        return
       wp.launch_tiled(
         _pcg_check_blocks,
         dim=d.nworld,
@@ -6316,9 +6623,14 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
       block_dim=m.block_dim.eff_pcg,
     )
 
+  def _pair():
+    # Amortize CUDA conditional nodes, never the convergence test.
+    _pcg_iteration()
+    _pcg_iteration()
+
   if max_it > 0:
     if m.opt.graph_conditional:
-      wp.capture_while(efm_nsolving, while_body=_pcg_iteration)
+      wp.capture_while(efm_nsolving, while_body=_pair if xyz and max_it % 2 == 0 else _pcg_iteration)
     else:
       for _ in range(max_it):
         _pcg_iteration()

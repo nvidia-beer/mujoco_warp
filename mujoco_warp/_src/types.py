@@ -1650,6 +1650,7 @@ class Model:
     efm_K_rownnz: row non-zeros in effective flex stiffness CSR (nv,)
     efm_K_rowadr: row addresses in effective flex stiffness CSR (nv,)
     efm_K_colind: column indices in effective flex stiffness CSR (nefmK,)
+    efm_K_blockadr: optional CSR row offsets for vertex and directed-edge XYZ blocks (nefm_xyz,)
     efm_dofid: starting DOF index for each covered flex triple (nefmdof,)
     efm_L_dofid: global DOF index for each permuted Cholesky row (3*nefmdof,)
     efm_L_rownnz: row non-zeros in 1D rod effective Cholesky factor (3*nefmdof,)
@@ -1709,6 +1710,7 @@ class Model:
     has_1d_flex: whether the model contains 1D flexes
     has_2d_flex: whether the model contains 2D flexes
     has_3d_flex: whether the model contains 3D flexes
+    tet_only_elasticity: whether all non-interpolated element stiffness arrays belong to tetrahedra
     max_flex_dim: maximum flex dimension in the model
     block_dim: block dim options
     body_tree: list of body ids by tree level
@@ -2267,6 +2269,7 @@ class Model:
   efm_K_rownnz: array("nv", int)
   efm_K_rowadr: array("nv", int)
   efm_K_colind: array("nefmK", int)
+  efm_K_blockadr: array("nefm_xyz", wp.vec3i)
   efm_dofid: array("nefmdof", int)
   efm_L_dofid: array("nefm_3dof", int)
   efm_L_rownnz: array("nefm_3dof", int)
@@ -2324,6 +2327,7 @@ class Model:
   has_1d_flex: bool
   has_2d_flex: bool
   has_3d_flex: bool
+  tet_only_elasticity: bool
   max_flex_dim: int
   block_dim: BlockDim
   body_tree: tuple[array("nbody", int), ...]

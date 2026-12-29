@@ -22,6 +22,7 @@ import mujoco
 import numpy as np
 import warp as wp
 
+from mujoco_warp._src import derivative
 from mujoco_warp._src import history
 from mujoco_warp._src import math
 from mujoco_warp._src import sleep
@@ -40,11 +41,13 @@ CONTACT_EXCLUDE_PASSIVE = 4
 
 @wp.kernel(enable_backward=False)
 def _body_ancestors(
+  # Model:
   body_parentid: wp.array[int],
   body_dofnum: wp.array[int],
   body_dofadr: wp.array[int],
   dof_parentid: wp.array[int],
-  body_isdofancestor_out: wp.array2d[int],
+  # Out:
+  ancestors_out: wp.array2d[int],
 ):
   body = wp.tid()
   b = int(body)
@@ -54,25 +57,27 @@ def _body_ancestors(
     return
   dof = body_dofadr[b] + body_dofnum[b] - 1
   while dof >= 0:
-    body_isdofancestor_out[body, dof] = 1
+    ancestors_out[body, dof] = 1
     dof = dof_parentid[dof]
 
 
 @wp.kernel(enable_backward=False)
 def _mass_addresses(
+  # Model:
   M_rownnz: wp.array[int],
   M_rowadr: wp.array[int],
   M_colind: wp.array[int],
-  M_elemid_out: wp.array2d[int],
-  M_hinit_i_out: wp.array[int],
+  # Out:
+  addresses_out: wp.array2d[int],
+  rows_out: wp.array[int],
 ):
   row = wp.tid()
-  first = wp.max(0, row + 1 - M_elemid_out.shape[1])
+  first = wp.max(0, row + 1 - addresses_out.shape[1])
   start = M_rowadr[row]
   for k in range(M_rownnz[row]):
     address = start + k
-    M_elemid_out[row, M_colind[address] - first] = address
-    M_hinit_i_out[address] = row
+    addresses_out[row, M_colind[address] - first] = address
+    rows_out[address] = row
 
 
 @wp.kernel(enable_backward=False)
@@ -1079,6 +1084,11 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.has_1d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 1))
   m.has_2d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 2))
   m.has_3d_flex = bool(mjm.nflex > 0 and np.any(mjm.flex_dim == 3))
+  # Match the early returns in _flex_elasticity. Use structural addresses,
+  # not current stiffness values, since the latter can change at runtime.
+  m.tet_only_elasticity = m.has_3d_flex and not np.any(
+    (mjm.flex_dim != 3) & (mjm.flex_interp == 0) & (mjm.flex_stiffnessadr >= 0)
+  )
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0
   m.block_dim = types.BlockDim()
   # Derive CG solver block_dim from nv: clamp(round_up_to_32(nv), 32, 256)
@@ -1097,6 +1107,10 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_rowadr = efm_d.efm_K_rowadr if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
+  m.efm_K_blockadr = None
+  index_xyz = (
+    m.nv >= 4096 and m.nefmK > 0 and not m.efm_general_csr and m.has_3d_flex and not mjm.nflexnode and wp.get_device().is_cuda
+  )
   has_stretch_or_interp = any(
     not mjm.flex_rigid[f]
     and mjm.flex_edgeequality[f] != 3
@@ -2072,6 +2086,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nM_mulm": len(m.M_mulm_entry),
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
+      "nefm_xyz": 2 * m.nflexedge + m.nflexvert if index_xyz else 0,
     }
   )
   for f in dataclasses.fields(types.Model):
@@ -2079,6 +2094,8 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       batch_size = batch_sizes.get(f.name, 1)
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
+  if index_xyz:
+    derivative.index_xyz_blocks(m)
   if device_ancestors:
     wp.launch(
       _body_ancestors,

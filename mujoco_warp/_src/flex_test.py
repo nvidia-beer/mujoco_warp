@@ -7301,6 +7301,38 @@ class FlexRodBendingTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qpos[0], qpos[1]))
       self.assertFalse(np.allclose(plastic[0], plastic[1]))
 
+  def test_rod_temporal_transport_across_warps(self):
+    """Two warps share old edge frames; one missing frame must fall back for the whole chain."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" timestep="0.001" gravity="0 0 0"/>
+        <worldbody>
+          <flexcomp name="cable" type="grid" count="49 1 1" dim="1"
+                    spacing="0.02 0.02 0.02" radius="0.002" mass="0.1">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <edge equality="true"/>
+            <elasticity young="2e5" poisson="0.3" damping="0.01"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=1,
+    )
+    ref = mujoco.MjData(mjm)
+    ref.qpos[:] = d.qpos.numpy()[0]
+    ref.qvel[:] = 0.05 * np.sin(np.arange(mjm.nv))
+    d.qvel.assign(ref.qvel[None].astype(np.float32))
+    for step in range(6):
+      if step == 3:
+        start = mjm.flex_plasticadr[0] + 6 * 32
+        ref.plastic[start : start + 6] = 0.0
+        d.plastic.assign(ref.plastic[None].astype(np.float32))
+      mujoco.mj_step(mjm, ref)
+      mjw.step(m, d)
+      np.testing.assert_allclose(d.plastic.numpy()[0], ref.plastic, atol=2e-4, rtol=1e-3)
+      np.testing.assert_allclose(d.qvel.numpy()[0], ref.qvel, atol=5e-4, rtol=2e-3)
+
   @parameterized.product(
     solver=["CG", "Newton"],
     pin=["0 1", "0"],

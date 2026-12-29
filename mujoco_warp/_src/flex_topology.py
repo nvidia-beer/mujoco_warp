@@ -20,6 +20,7 @@ from copy import copy
 
 import warp as wp
 
+from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import passive
 from mujoco_warp._src import types
@@ -50,11 +51,13 @@ def _starts(keys_in: wp.array[wp.int64], flags_out: wp.array[int]):
 
 @wp.kernel(enable_backward=False)
 def _edges(
+  # In:
   keys_in: wp.array[wp.int64],
   order_in: wp.array[int],
   index_in: wp.array[int],
   length_in: wp.array[float],
   invmass_in: wp.array2d[float],
+  # Out:
   edge_out: wp.array[wp.vec2i],
   elemedge_out: wp.array[int],
   length_out: wp.array[float],
@@ -101,8 +104,10 @@ def _row_starts(blocks_in: wp.array[wp.int64], starts_out: wp.array[int]):
 
 @wp.kernel(enable_backward=False)
 def _csr(
+  # In:
   blocks_in: wp.array[wp.int64],
   starts_in: wp.array[int],
+  # Out:
   nnz_out: wp.array[int],
   adr_out: wp.array[int],
   col_out: wp.array[int],
@@ -186,6 +191,7 @@ def _connectivity(m, lengths):
 
 @wp.kernel(enable_backward=False)
 def _addresses(
+  # Out:
   index_out: wp.array[int],
   body_out: wp.array[int],
   parent_out: wp.array[int],
@@ -218,9 +224,11 @@ def _addresses(
 
 @wp.kernel(enable_backward=False)
 def _bodies(
+  # In:
   rest_in: wp.array[wp.vec3],
   mass_in: wp.array[float],
   damping: float,
+  # Out:
   pos_out: wp.array2d[wp.vec3],
   mass_out: wp.array2d[float],
   subtree_out: wp.array2d[float],
@@ -236,7 +244,6 @@ def _bodies(
   pos_out[0, b] = rest_in[i]
   mass_out[0, b] = mass
   subtree_out[0, b] = mass
-  wp.atomic_add(subtree_out, 0, 0, mass)
   weight_out[0, b] = wp.vec2(1.0 / mass, 0.0)
   for j in range(3):
     invmass_out[0, 3 * i + j] = 1.0 / mass
@@ -296,7 +303,7 @@ def _xyz(m, rest, mass, damping):
   tile = types.TILE_SIZE_JTDAJ_SPARSE if nv > types.H_ONE_TILE_MAX else 4
   m.nv_pad = ((nv + tile - 1) // tile) * tile
   # No native collision shell, dense Newton tiles, or general tree-Jacobian
-  # lookup is used by this specialization. Never expose stale pre-cut indexes.
+  # lookup is used by this specialization. Discard indices from the previous topology.
   m.body_isdofancestor = wp.empty((0, 0), dtype=int)
   m.M_tile_colmask = wp.empty((0, 0), dtype=wp.uint64)
   m.M_tile_offdiag = wp.empty(0, dtype=int)
@@ -345,6 +352,7 @@ def _xyz(m, rest, mass, damping):
   m.body_pos = wp.zeros((1, n + 1), dtype=wp.vec3)
   m.body_mass = wp.zeros((1, n + 1), dtype=float)
   m.body_subtreemass = wp.zeros_like(m.body_mass)
+  wp.utils.array_sum(mass, out=m.body_subtreemass[0, :1])
   m.body_invweight0 = wp.zeros((1, n + 1), dtype=wp.vec2)
   m.dof_invweight0 = wp.empty((1, nv), dtype=float)
   m.dof_damping = wp.empty_like(m.dof_invweight0)
@@ -422,6 +430,8 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
   m.flex_elem_rodedge = wp.full(nt, wp.vec2i(-1, 1))
   m.flex_elemlayer = wp.zeros(nt, dtype=int)
   _connectivity(m, lengths)
+  m.efm_K_blockadr = wp.empty(2 * m.nflexedge + m.nflexvert, dtype=wp.vec3i)
+  derivative.index_xyz_blocks(m)
 
   d = copy(d)
   d.nvmax, d.nvmax_pad = m.nv, io._nvmax_pad(m.nv)

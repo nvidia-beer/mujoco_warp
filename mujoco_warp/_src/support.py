@@ -565,6 +565,51 @@ def rod_chain_edge_director(
 
 
 @wp.func
+def rod_temporal_hinge(
+  # Data in:
+  plastic_in: wp.array2d[float],
+  flexvert_xpos_in: wp.array2d[wp.vec3],
+  # In:
+  verts: wp.array[wp.vec2i],
+  world: int,
+  va: int,
+  padr: int,
+  eadr: int,
+  edge: int,
+):
+  """Transport from stored frames, without a spatial dependency. Only for unclamped rods.
+
+  Edge zero has no incoming hinge. A missing/invalid director requires the
+  ordinary streaming algorithm for the whole chain, not a local substitute.
+  """
+  tangent = wp.vec3(0.0)
+  director = wp.vec3(0.0)
+  angle = float(0.0)
+  valid = bool(True)
+  for e in range(wp.max(0, edge - 1), edge + 1):
+    v = verts[eadr + e]
+    dx = flexvert_xpos_in[world, va + v[1]] - flexvert_xpos_in[world, va + v[0]]
+    length = wp.length(dx)
+    stored, old_t, old_u = rod_edge_state(plastic_in, world, padr, e)
+    if not stored or length < MJ_MINVAL:
+      valid = False
+      break
+    t = dx / length
+    ok, u, _v = rod_parallel_transport(old_t, t, old_u)
+    if not ok:
+      valid = False
+      break
+    if e == edge and edge > 0:
+      transport, ut, vt = rod_parallel_transport(tangent, t, director)
+      if not transport:
+        valid = False
+      angle = wp.atan2(wp.dot(u, vt), wp.dot(u, ut))
+    tangent = t
+    director = u
+  return valid, tangent, director, angle
+
+
+@wp.func
 def rod_box_elem(
   # Model:
   qpos0: wp.array2d[float],

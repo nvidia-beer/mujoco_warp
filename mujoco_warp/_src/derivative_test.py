@@ -4509,11 +4509,10 @@ class DerivativeTest(parameterized.TestCase):
     if nworld == 2:
       self.assertFalse(np.allclose(qacc[0], qacc[1]))
 
-  @parameterized.parameters(1, 2)
-  def test_large_flex_pcg(self, nworld):
+  @parameterized.parameters((1, False), (2, False), (1, True))
+  def test_large_flex_pcg(self, nworld, snh):
     """Check packed XYZ matvecs and multi-block stopping against native MuJoCo."""
-    mjm, _, m, d = test_data.fixture(
-      xml="""
+    spec = mujoco.MjSpec.from_string("""
       <mujoco>
         <option solver="CG" integrator="discrete" jacobian="sparse" gravity="0 0 0" tolerance="1e-6"/>
         <worldbody>
@@ -4523,18 +4522,20 @@ class DerivativeTest(parameterized.TestCase):
           </flexcomp>
         </worldbody>
       </mujoco>
-      """,
-      nworld=nworld,
-      nconmax=0,
-      njmax=0,
-      njmax_nnz=0,
-    )
+      """)
+    if snh:
+      spec.flexes[0].elastic3d = 1
+    mjm = spec.compile()
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=nworld, nconmax=0, njmax=0, njmax_nnz=0)
     self.assertGreaterEqual(m.nv, 4096)
     self.assertGreaterEqual(m.nefmK, 12 * m.nv)
     qvel = np.zeros((nworld, m.nv), dtype=np.float32)
     qvel[0, ::17] = 0.03
     d.qvel.assign(qvel)
     d.qacc_smooth.fill_(wp.inf)
+    if snh:
+      d.qacc_warmstart.fill_(wp.inf)
     mjw.forward(m, d)
     result = d.qacc_smooth.numpy()
     for w in range(nworld):
@@ -4551,6 +4552,29 @@ class DerivativeTest(parameterized.TestCase):
     rhs = d.qfrc_smooth.numpy() + d.efm_c.numpy() + d.efm_ca.numpy()
     err = np.linalg.norm(product.numpy() - rhs, axis=1)
     self.assertTrue(np.all(err <= 2e-5 * np.linalg.norm(rhs, axis=1) + 1e-8), err)
+    if snh:
+      # A collinear seed must be rescaled to the new load. An explicit
+      # zero RHS must not inherit the previous smooth acceleration.
+      acceleration = np.tile([0.3, -0.7, 1.2], m.nv // 3).astype(np.float32)[None, :]
+      d.qacc_warmstart.assign(2 * acceleration)
+      derivative.eff_mul_m(m, d, product, wp.array(acceleration, dtype=float))
+      d.qfrc_smooth.assign(product.numpy() - d.efm_c.numpy() - d.efm_ca.numpy())
+      derivative.eff_solve(m, d, d.qacc_smooth)
+      np.testing.assert_allclose(d.qacc_smooth.numpy(), acceleration, atol=1e-4)
+      derivative.eff_solve(m, d, d.qacc_smooth, qfrc=wp.zeros_like(product))
+      np.testing.assert_array_equal(d.qacc_smooth.numpy(), 0.0)
+      if d.qacc.device.is_cuda and m.opt.graph_conditional:
+        # With a loose threshold the first update of a pair converges.
+        # The second launch must neither advance the solution nor flag overflow.
+        m.opt.tolerance.fill_(0.99)
+        load = wp.array(rhs, dtype=float)
+        m.opt.iterations = 9
+        derivative.eff_solve(m, d, product, qfrc=load)
+        m.opt.iterations = 10
+        d.overflow.zero_()
+        derivative.eff_solve(m, d, d.qacc_smooth, qfrc=load)
+        np.testing.assert_array_equal(d.qacc_smooth.numpy(), product.numpy())
+        np.testing.assert_array_equal(d.overflow.numpy(), 0)
 
   @parameterized.product(nworld=(1, 2), iterations=(0, 1), custom=(False, True))
   def test_eff_solve_pcg_overflow(self, nworld, iterations, custom):
