@@ -3149,6 +3149,40 @@ class IOTest(parameterized.TestCase):
     model.flex_vertbodyid[0] = model.flex_vertbodyid[-1]
     self.assertEqual(io._constraint_prefix(model), model.nv)
 
+  def test_flex_rebuild_prefix(self):
+    """A solver block boundary is not sufficient to authorize replacing a solid."""
+    # Stable Neo-Hookean elasticity is only available through MjSpec.
+    spec = mujoco.MjSpec.from_string("""
+      <mujoco>
+        <option integrator="discrete" solver="CG" jacobian="sparse"/>
+        <worldbody>
+          <flexcomp name="line" type="grid" dim="1" count="5 1 1" spacing=".1 .1 .1" radius=".005">
+            <edge equality="true"/>
+            <elasticity young="5000" damping=".01"/>
+          </flexcomp>
+          <body pos="0 0 1"><freejoint/><inertial pos="0 0 0" mass="1" diaginertia=".01 .02 .025"/></body>
+          <flexcomp name="block" type="grid" dim="3" count="2 2 2" spacing=".1 .1 .1" radius=".005" pos="0 0 2">
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    spec.flexes[-1].elastic3d = 1
+    model = spec.compile()
+    m = mjwarp.put_model(model)
+    p = m.flex_rebuild_prefix
+    self.assertEqual(p.nv, m.efm_constraint_nv)
+    self.assertEqual(p.nq, p.nv + 1)
+    self.assertEqual(p.ntree, model.ntree - 8)
+    self.assertEqual(p.nflexvert, 5)
+    self.assertEqual(p.nflexedge, 4)
+    self.assertEqual(p.nJfe, 24)
+    self.assertEqual(p.nefmK, m.efm_K_rownnz.numpy()[: p.nv].sum())
+    self.assertEqual(p.nefmdof, m.nefmdof - 8)
+    model.flex_plasticadr[-1] = 0
+    self.assertEqual(io._constraint_prefix(model), p.nv)
+    self.assertIsNone(mjwarp.put_model(model).flex_rebuild_prefix)
+
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_rod_hinge_map(self):

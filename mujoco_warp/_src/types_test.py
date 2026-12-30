@@ -337,6 +337,8 @@ class TypesTest(parameterized.TestCase):
       "efm_tree_id",
       "efm_tree_off",
       "efm_dof2blk",
+      "efm_constraint_nv",
+      "flex_rebuild_prefix",
       "efm_general_csr",
       "efm_max_chain",
       # Callbacks, kernel launch configuration, and derived sizes/flags.

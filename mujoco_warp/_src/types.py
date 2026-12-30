@@ -1404,6 +1404,27 @@ class Callback:
   contactfilter: Callable | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class FlexPrefix:
+  """Compiled spans to retain when replacing the trailing XYZ solid."""
+
+  ntree: int = 0
+  njnt: int = 0
+  nq: int = 0
+  nv: int = 0
+  nM: int = 0
+  nD: int = 0
+  nflex: int = 0
+  nflexvert: int = 0
+  nflexelem: int = 0
+  nflexelemdata: int = 0
+  nflexelemedge: int = 0
+  nflexedge: int = 0
+  nJfe: int = 0
+  nefmK: int = 0
+  nefmdof: int = 0
+
+
 @dataclasses.dataclass
 class Model:
   """Model definition and parameters.
@@ -1836,6 +1857,7 @@ class Model:
     # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     efm_constraint_nv: size of independent leading equality block, or nv if not certified
+    flex_rebuild_prefix: immutable spans preceding a replaceable XYZ solid, or None if uncertified
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
     nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
@@ -2540,6 +2562,7 @@ class Model:
   # warp only fields:
   nefmK: int
   efm_constraint_nv: int
+  flex_rebuild_prefix: FlexPrefix | None
   nefmdof: int
   nefmL: int
   nefmBT: int

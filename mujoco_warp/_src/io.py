@@ -356,6 +356,55 @@ def _constraint_prefix(mjm: mujoco.MjModel) -> int:
   return int(mjm.body_dofadr[first])
 
 
+def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix | None:
+  """Certify a replaceable solid at upload, before the model arrays move to the device."""
+  if not (m.has_flex_snh and m.nefmK and mjm.flex_dim[-1] == 3 and mjm.flex_centered[-1] and m.flex_simple[-1]):
+    return None
+  n = int(mjm.flex_vertnum[-1])
+  nv = mjm.nv - 3 * n
+  if (
+    mjm.nbody != mjm.ntree + 1
+    or mjm.nC != mjm.nv
+    or mjm.flex_stiffnessadr[-1] != 0
+    or mjm.nflexstiffness != types.FLEX_STIFFNESS_3D * mjm.flex_elemnum[-1]
+    or mjm.flex_plasticadr[-1] >= 0
+    or np.any(mjm.jnt_plasticadr[-3 * n :] >= 0)
+    or not np.array_equal(m.efm_dofid[-n:], np.arange(nv, mjm.nv, 3))
+  ):
+    return None
+
+  if mjm.nflex > 1:
+    # The metric partition alone does not guarantee that all prefix state can be retained.
+    if nv != m.efm_constraint_nv or np.any(mjm.flex_dim[:-1] != 1) or not np.isin(mjm.tree_dofnum[:-n], (1, 3, 6)).all():
+      return None
+  elif (
+    mjm.neq
+    or np.any(mjm.body_parentid)
+    or np.any(mjm.jnt_type[: mjm.njnt - 3 * n] != mujoco.mjtJoint.mjJNT_FREE)
+    or not np.array_equal(mjm.flex_vertbodyid, np.arange(mjm.nbody - n, mjm.nbody))
+  ):
+    return None
+
+  edge = int(mjm.flex_edgeadr[-1])
+  return types.FlexPrefix(
+    ntree=mjm.ntree - n,
+    njnt=mjm.njnt - 3 * n,
+    nq=mjm.nq - 3 * n,
+    nv=nv,
+    nM=int(mjm.dof_Madr[nv]),
+    nD=int(mjm.D_rowadr[nv]),
+    nflex=mjm.nflex - 1,
+    nflexvert=int(mjm.flex_vertadr[-1]),
+    nflexelem=int(mjm.flex_elemadr[-1]),
+    nflexelemdata=int(mjm.flex_elemdataadr[-1]),
+    nflexelemedge=int(mjm.flex_elemedgeadr[-1]),
+    nflexedge=edge,
+    nJfe=int(mjm.flexedge_J_rowadr[edge]),
+    nefmK=int(m.efm_K_rowadr[nv]),
+    nefmdof=m.nefmdof - n,
+  )
+
+
 def _eff_flex_stiff_possible(mjm: mujoco.MjModel, f: int) -> bool:
   """Whether flex f contributes elastic stiffness to the metric, see mj_effFlexStiffPossible."""
   if mjm.flex_rigid[f]:
@@ -1514,6 +1563,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       raise ValueError("efm_K_colind must have unique column indices within each row.")
   m.nefmdof = int(efm_d.nefmdof) if efm_d else 0
   m.efm_dofid = efm_d.efm_dofid if (efm_d and efm_d.efm_dofid is not None) else np.zeros(0, dtype=np.int32)
+  m.flex_rebuild_prefix = _flex_rebuild_prefix(mjm, m)
   chol_info = _get_efm_chol_info(mjm, efm_d)
   m.efm_chol_active = bool(chol_info["active"])
   m.nefmL = int(chol_info["nefmL"])
