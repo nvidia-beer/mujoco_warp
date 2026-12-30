@@ -8262,6 +8262,89 @@ def _add_discrete_metric_h(
     )
 
 
+def independent_metric_block(m: types.Model, d: types.Data) -> types.Model | None:
+  """Factorization view of a small independent equality block."""
+  n = m.efm_constraint_nv
+  if (
+    0 < n <= 256
+    and m.nv >= 4096
+    and m.neq
+    and d.nworld <= 8
+    and d.qacc.device.is_cuda
+    and m.opt.integrator == types.IntegratorType.DISCRETE
+    and m.opt.solver == types.SolverType.CG
+    and m.opt.iterations > 0
+    and m.is_sparse
+    and m.opt.disableflags & types.DisableBit.WARMSTART
+    and m.opt.disableflags & types.DisableBit.ISLAND
+    and not (m.has_non_simple_flex or m.efm_chol_active or m.has_fluid)
+    and not (m.opt.enableflags & types.EnableBit.SLEEP)
+    and not m.opt.deterministic
+    and not m.opt.run_collision_detection
+    and d.naconmax == 0
+  ):
+    tile = types.TILE_SIZE_JTDAJ_DENSE
+    padded = ((n + 3) // 4) * 4 if n <= types.H_ONE_TILE_MAX else (n // tile + 1) * tile
+    # Full-system permutations and symbolic masks do not describe this block.
+    # Detect nonzero tiles on the assembled matrix, including equality curvature.
+    return dataclasses.replace(
+      m, nv=n, nv_pad=padded, has_h_perm=False, M_tile_size=tile, M_tile_full=not m.nefmK, M_tile_has_efmK=False
+    )
+  return None
+
+
+def eff_solve_partitioned(m: types.Model, d: types.Data, small: types.Model):
+  """Keep large loads in the leading block out of the trailing PCG stopping criterion."""
+  rhs = wp.empty_like(d.qacc_smooth)
+  wp.launch(
+    _add_qfrc_smooth_eff,
+    dim=(d.nworld, m.nv),
+    inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca],
+    outputs=[rhs],
+  )
+  rhs[:, : small.nv].zero_()
+  # Twist chains are entirely in the zero block. Keep global CSR indices,
+  # but skip their serial tridiagonal solves and widen the per-world reductions.
+  block_dim = dataclasses.replace(m.block_dim, eff_pcg=1024)
+  trailing = dataclasses.replace(m, nflexrodedge=0, block_dim=block_dim)
+  derivative.eff_solve(trailing, d, d.qacc_smooth, qfrc=rhs)
+  leading = wp.empty((d.nworld, small.nv), dtype=float)
+  eff_solve_newton(small, d, leading)
+  wp.copy(d.qacc_smooth[:, : small.nv], leading)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _add_sparse_equalities(
+  # Data in:
+  ne_in: wp.array[int],
+  # In:
+  rowadr_in: wp.array2d[int],
+  rownnz_in: wp.array2d[int],
+  colind_in: wp.array3d[int],
+  J_in: wp.array3d[float],
+  D_in: wp.array2d[float],
+  aref_in: wp.array2d[float],
+  # Out:
+  h_out: wp.array3d[float],
+  rhs_out: wp.array2d[float],
+):
+  """Accumulate J' D J and J' D aref for the independent quadratic block."""
+  worldid, row = wp.tid()
+  if row >= ne_in[worldid]:
+    return
+  start = rowadr_in[worldid, row]
+  end = start + rownnz_in[worldid, row]
+  for i in range(start, end):
+    r = colind_in[worldid, 0, i]
+    value = J_in[worldid, 0, i] * D_in[worldid, row]
+    # independent_metric_block excludes deterministic solves.
+    wp.atomic_add(rhs_out, worldid, r, value * aref_in[worldid, row])  # kernel_analyzer: ignore[atomic]
+    for j in range(start, end):
+      c = colind_in[worldid, 0, j]
+      if c >= r:
+        wp.atomic_add(h_out, worldid, r, c, value * J_in[worldid, 0, j])  # kernel_analyzer: ignore[atomic]
+
+
 def use_eff_solve_newton(m: types.Model, d: types.Data, has_efm_con: bool = False) -> bool:
   """Whether direct Cholesky can solve the unconstrained effective-metric system."""
   return (
@@ -8290,8 +8373,10 @@ def eff_solve_newton(
   efm_con: Optional[tuple] = None,
   skip: Optional[wp.array] = None,
   ctx: Optional[SolverContext] = None,
+  *,
+  equalities: bool = False,
 ):
-  """Solves (M + S) qacc = qfrc_eff via direct Cholesky factorization.
+  """Factor the effective metric, optionally including the leading equality rows.
 
   When ``ctx`` is provided, its Hessian and sparse-tile buffers are reused as
   scratch. Callers must only pass ``ctx`` before ``solve()`` (which rebuilds
@@ -8388,6 +8473,14 @@ def eff_solve_newton(
     inputs=[m.opt.enableflags, m.dof_treeid, d.tree_awake, d.qfrc_smooth, d.efm_c, d.efm_ca],
     outputs=[rhs],
   )
+  if equalities:
+    e = d.efc
+    wp.launch(
+      _add_sparse_equalities,
+      dim=(d.nworld, d.njmax),
+      inputs=[d.ne, e.J_rowadr, e.J_rownnz, e.J_colind, e.J, e.D, e.aref],
+      outputs=[h, rhs],
+    )
 
   if m.nv <= types.H_ONE_TILE_MAX:
     wp.launch_tiled(
@@ -13527,6 +13620,7 @@ def _solve(
   if ctx is None:
     ctx = create_solver_context(m, d, inplace_cholesky=True)
   is_discrete = m.opt.integrator == types.IntegratorType.DISCRETE
+  original = d
   if is_discrete:
     d = dataclasses.replace(d, qfrc_smooth=_get_qfrc_smooth_eff(m, d, ctx, ready=qfrc_smooth_eff_ready))
 
@@ -13564,6 +13658,15 @@ def _solve(
   # TODO(team): extend _warmstart_best to non-discrete integrators
   if warmstart and run_qacc_smooth and is_discrete:
     _warmstart_best(m, d, ctx, skip)
+
+  # J = [J1, 0]. Seed the existing CG refinement with the solution of the
+  # small constrained block, preserving the unconstrained trailing solve.
+  if is_discrete and run_qacc_smooth and skip is None and efm_con is None and not qfrc_smooth_eff_ready:
+    small = independent_metric_block(m, d)
+    if small is not None:
+      estimate = wp.empty((d.nworld, small.nv), dtype=float)
+      eff_solve_newton(small, original, estimate, equalities=True)
+      wp.copy(d.qacc[:, : small.nv], estimate)
 
   # context
   init_context(m, d, ctx, grad=False, skip=skip)

@@ -3125,6 +3125,30 @@ class IOTest(parameterized.TestCase):
     with self.assertRaises(NotImplementedError):
       mjwarp.put_model(mjm)
 
+  def test_constraint_prefix(self):
+    """The partition must fall back if a row or a shared body can couple the two flexes."""
+    model = mujoco.MjModel.from_xml_string("""
+      <mujoco>
+        <worldbody>
+          <flexcomp name="line" type="grid" dim="1" count="5 1 1" spacing=".1 .1 .1" radius=".005">
+            <edge equality="true"/>
+          </flexcomp>
+          <flexcomp name="solid" type="grid" dim="3" count="2 2 2" spacing=".1 .1 .1" radius=".005">
+            <elasticity young="1000" poisson=".3"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    self.assertEqual(io._constraint_prefix(model), model.nv - 3 * model.flex_vertnum[-1])
+    model.eq_obj1id[0] = 1
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+    model.eq_obj1id[0] = 0
+    model.dof_frictionloss[-1] = 1.0
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+    model.dof_frictionloss[-1] = 0.0
+    model.flex_vertbodyid[0] = model.flex_vertbodyid[-1]
+    self.assertEqual(io._constraint_prefix(model), model.nv)
+
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")
   def test_flex_rod_hinge_map(self):

@@ -30,6 +30,7 @@ import mujoco_warp as mjw
 from mujoco_warp import ConeType
 from mujoco_warp import SolverType
 from mujoco_warp import test_data
+from mujoco_warp._src import derivative
 from mujoco_warp._src import island
 from mujoco_warp._src import island_solver
 from mujoco_warp._src import solver
@@ -420,6 +421,64 @@ def _megakernel_fixture(cone, jacobian, nbox, condim=3):
 
 
 class SolverTest(parameterized.TestCase):
+  @parameterized.product(count=(5, 35), nworld=(1, 2))
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large flex CUDA path.")
+  def test_independent_flex_equality_predictor(self, count, nworld):
+    """A large leading load must not hide the residual on the independent flex."""
+    _, _, m, d = test_data.fixture(
+      xml=f"""
+      <mujoco>
+        <option integrator="discrete" solver="CG" jacobian="sparse" gravity="0 0 0" tolerance=".0001">
+          <flag warmstart="disable" island="disable"/>
+        </option>
+        <worldbody>
+          <flexcomp name="line" type="grid" count="{count} 1 1" spacing=".02 .02 .02" dim="1" mass=".05" radius=".002">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <edge equality="true" solref=".004 1" solimp=".999 .999 .001"/>
+            <elasticity young="5000" damping=".01"/>
+          </flexcomp>
+          <flexcomp name="solid" type="grid" count="12 12 10" spacing=".05 .05 .05" dim="3" mass="10" radius=".002">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=count,
+      njmax_nnz=count * 6,
+    )
+    p = m.efm_constraint_nv
+    self.assertEqual(p, m.nv - 3 * 1440)
+    m.opt.run_collision_detection = True
+    self.assertIsNone(solver.independent_metric_block(m, d))
+    m.opt.run_collision_detection = False
+    self.assertEqual(solver.independent_metric_block(m, d).nv, p)
+    loads = np.zeros((nworld, m.nv), dtype=np.float32)
+    loads[0, 0] = 0.4
+    loads[0, p::37] = 0.002
+    d.qfrc_applied.assign(loads)
+    mjw.forward(m, d)
+    with wp.ScopedCapture() as capture:
+      mjw.forward(m, d)
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(d.ne.numpy(), count - 1)
+    reaction = d.qfrc_constraint.numpy()
+    self.assertGreater(np.linalg.norm(reaction[0, :p]), 0.0)
+    np.testing.assert_array_equal(reaction[:, p:], 0.0)
+    product = wp.empty_like(d.qacc)
+    rhs = d.qfrc_smooth.numpy() + d.efm_c.numpy() + d.efm_ca.numpy()
+    derivative.eff_mul_m(m, d, product, d.qacc)
+    residual = product.numpy() - rhs - reaction
+    derivative.eff_mul_m(m, d, product, d.qacc_smooth)
+    smooth_residual = product.numpy() - rhs
+    for w in range(nworld):
+      self.assertLess(np.linalg.norm(residual[w, :p]), 1e-3 * np.linalg.norm(rhs[w, :p]) + 1e-8)
+      self.assertLess(np.linalg.norm(residual[w, p:]), 2e-4 * np.linalg.norm(rhs[w, p:]) + 1e-8)
+      for block in (slice(p), slice(p, None)):
+        self.assertLess(np.linalg.norm(smooth_residual[w, block]), 1.1e-4 * np.linalg.norm(rhs[w, block]) + 1e-8)
+
   @absltest.skipIf(not wp.get_device().is_cuda, "Deterministic scatter buffers require CUDA.")
   def test_deterministic_sparse_row_stride(self):
     """Narrow row launches keep deterministic sparse scatters within their record buffer."""

@@ -1835,6 +1835,7 @@ class Model:
 
     # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
+    efm_constraint_nv: size of independent leading equality block, or nv if not certified
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
     nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
@@ -2537,6 +2538,7 @@ class Model:
   mapD2M: array("nC", int)
   # warp only fields:
   nefmK: int
+  efm_constraint_nv: int
   nefmdof: int
   nefmL: int
   nefmBT: int

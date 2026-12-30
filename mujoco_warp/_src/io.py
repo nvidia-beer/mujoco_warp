@@ -319,6 +319,43 @@ def _flex_simple(mjm: mujoco.MjModel, f: int) -> bool:
   return True
 
 
+def _constraint_prefix(mjm: mujoco.MjModel) -> int:
+  """Find an independent trailing XYZ flex with no equality or limit rows."""
+  if (
+    mjm.nflex < 2
+    or mjm.flex_dim[-1] != 3
+    or mjm.ntendon
+    or mjm.nu
+    or mjm.ngeom
+    or np.any(mjm.flex_interp)
+    or np.any(mjm.body_parentid)
+    or np.any(mjm.jnt_limited)
+    or np.any(mjm.dof_frictionloss)
+  ):
+    return mjm.nv
+
+  # Disjoint trees and flex vertices imply block-diagonal inertia and stiffness.
+  start = int(mjm.flex_vertadr[-1])
+  first = mjm.nbody - int(mjm.flex_vertnum[-1])
+  if (
+    first <= 1
+    or not np.array_equal(mjm.flex_vertbodyid[start:], np.arange(first, mjm.nbody))
+    or np.any(mjm.flex_vertbodyid[:start] >= first)
+    or np.any(mjm.body_dofnum[first:] != 3)
+  ):
+    return mjm.nv
+  for i, kind in enumerate(mjm.eq_type):
+    if kind == types.EqType.FLEX:
+      if mjm.eq_obj1id[i] == mjm.nflex - 1:
+        return mjm.nv
+    elif kind in (types.EqType.CONNECT, types.EqType.WELD):
+      if mjm.eq_objtype[i] != mujoco.mjtObj.mjOBJ_BODY or max(mjm.eq_obj1id[i], mjm.eq_obj2id[i]) >= first:
+        return mjm.nv
+    else:
+      return mjm.nv
+  return int(mjm.body_dofadr[first])
+
+
 def _eff_flex_stiff_possible(mjm: mujoco.MjModel, f: int) -> bool:
   """Whether flex f contributes elastic stiffness to the metric, see mj_effFlexStiffPossible."""
   if mjm.flex_rigid[f]:
@@ -1461,6 +1498,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.max_flex_interp_npc = max(((int(o) + 1) ** 3 for o in mjm.flex_interp if int(o) > 0), default=0)
   efm_d = _get_efm_data(mjm, efm_general_csr, flex_interp_assemblable)
   m.nefmK = int(efm_d.nefmK) if efm_d else 0
+  m.efm_constraint_nv = _constraint_prefix(mjm)
   m.efm_K_rownnz = efm_d.efm_K_rownnz if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_rowadr = efm_d.efm_K_rowadr if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
