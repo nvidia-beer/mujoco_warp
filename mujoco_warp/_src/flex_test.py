@@ -9492,6 +9492,58 @@ class FlexRodBendingTest(parameterized.TestCase):
       self.assertFalse(np.allclose(qfrc_damper[0], qfrc_damper[1]))
 
   @parameterized.parameters(1, 2)
+  def test_rod_twist_tile_boundary(self, nworld):
+    """Compare seeded 64-edge transport and the longer streaming fallback across graph replays."""
+    if not wp.get_device().is_cuda:
+      self.skipTest("Tiled twist transport needs CUDA.")
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" gravity="0 0 0" timestep=".001"/>
+        <worldbody>
+          <flexcomp name="a" type="grid" dim="1" count="65 1 1" spacing=".04 .04 .04" radius=".003" mass=".2">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" damping=".001"/>
+          </flexcomp>
+          <flexcomp name="b" type="grid" dim="1" count="66 1 1" spacing=".04 .04 .04" radius=".003" mass=".2" pos="0 1 0">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" damping=".001"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    d.plastic.zero_()
+    mjw.step(m, d)
+    with wp.ScopedCapture() as capture:
+      mjw.step(m, d)
+    rng = np.random.default_rng(42)
+    for replay in range(2):
+      pos = rng.normal(0, 0.0005, d.qpos.shape).astype(np.float32)
+      vel = rng.normal(0, 0.01, d.qvel.shape).astype(np.float32)
+      d.qpos.assign(pos)
+      d.qvel.assign(vel)
+      state = d.plastic.numpy()
+      if replay and nworld == 2:
+        # One unseeded edge must send just its chain through the ordered fallback.
+        state[1, 6 * 32 : 6 * 33] = 0
+        d.plastic.assign(state)
+      wp.capture_launch(capture.graph)
+      result = d.plastic.numpy()
+      for w in range(nworld):
+        ref = mujoco.MjData(mjm)
+        ref.qpos[:] = pos[w]
+        ref.qvel[:] = vel[w]
+        ref.plastic[:] = state[w]
+        mujoco.mj_step(mjm, ref)
+        np.testing.assert_allclose(result[w], ref.plastic, atol=1e-5, rtol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(result[0], result[1]))
+
+  @parameterized.parameters(1, 2)
   def test_rod_twist_state_parity(self, nworld):
     """Twist reference carried in the plastic state and motor-twisted rod match MuJoCo C."""
     mjm, _, m, d = test_data.fixture(

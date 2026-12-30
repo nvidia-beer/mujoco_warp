@@ -594,7 +594,7 @@ def _compute_flex_awake(
 
 
 @cache_kernel
-def _next_rod_twist(enable_sleep: bool = False):
+def _next_rod_twist(enable_sleep: bool = False, parallel: bool = False):
   @wp.kernel(module="unique", enable_backward=False)
   def kernel(
     # Model:
@@ -621,7 +621,10 @@ def _next_rod_twist(enable_sleep: bool = False):
     plastic_out: wp.array2d[float],
   ):
     """Carries per-edge (t_e, u_e) reference directors and unwrapped dpsi_h of 1D DER rods."""
-    worldid, flexid = wp.tid()
+    if wp.static(parallel):
+      worldid, flexid, lane = wp.tid()
+    else:
+      worldid, flexid = wp.tid()
     if not flex_rod_is_chain[flexid] or not flex_rod_ref_ok_in[worldid, flexid]:
       return
     padr = flex_plasticadr[flexid]
@@ -635,9 +638,8 @@ def _next_rod_twist(enable_sleep: bool = False):
       if not flex_awake_in[worldid, flexid]:
         return
 
-    # Validate all edges and hinge parallel transports before mutating plastic_out.
     z3 = wp.vec3(0.0)
-    ok0, _anc0, _tp0, t_prev, u_prev, _vp0, _l0 = support.rod_chain_edge_director(
+    ok0, anchored, _tp0, t_prev, u_prev, _vp0, _l0 = support.rod_chain_edge_director(
       flex_vertadr,
       flex_plasticadr,
       flex_vertbodyid,
@@ -654,10 +656,34 @@ def _next_rod_twist(enable_sleep: bool = False):
       flex_rod_tail_loc_in,
       worldid,
       flexid,
-      0,
+      wp.min(lane, nedge - 1) if wp.static(parallel) else 0,
       z3,
       z3,
     )
+    if wp.static(parallel):
+      # An anchored director depends only on the previous step, not its neighbor.
+      # Exchange the new frames before writing any part of the in-place state.
+      if nedge <= wp.block_dim():
+        frames = wp.tile(wp.spatial_vector(t_prev, u_prev), preserve_type=True)
+        prev = wp.tile_extract(frames, wp.max(0, lane - 1))
+        ok, ut, vt = support.rod_parallel_transport(wp.spatial_top(prev), t_prev, wp.spatial_bottom(prev))
+        failed = lane < nedge and (not ok0 or not anchored or (lane > 0 and not ok))
+        if wp.tile_sum(wp.tile(int(failed)))[0] == 0:
+          if lane < nedge:
+            if lane > 0:
+              index = padr + 6 * nedge + lane - 1
+              angle = wp.atan2(wp.dot(u_prev, vt), wp.dot(u_prev, ut))
+              jump = angle - plastic_in[worldid, index]
+              plastic_out[worldid, index] = angle - 2.0 * wp.pi * wp.round(jump / (2.0 * wp.pi))
+            for j in range(3):
+              plastic_out[worldid, padr + 6 * lane + j] = t_prev[j]
+              plastic_out[worldid, padr + 6 * lane + 3 + j] = u_prev[j]
+          return
+      # Lane zero already holds the first frame for ordered propagation.
+      if lane != 0:
+        return
+
+    # Validate all edges and hinge parallel transports before mutating plastic_out.
     if not ok0:
       return
     for h in range(nhinge):
@@ -2320,9 +2346,12 @@ def advance(
 
   # carry the twist reference of 1D rods to the configuration of this step (flexvert_xpos)
   if m.nplastic > 0 and m.nflexrodedge > 0:
-    wp.launch(
-      _next_rod_twist(sleep_enabled),
+    parallel = d.qpos.device.is_cuda and d.nworld <= 8
+    launch = wp.launch_tiled if parallel else wp.launch
+    launch(
+      _next_rod_twist(sleep_enabled, parallel),
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.flex_vertadr,
         m.flex_plasticadr,
