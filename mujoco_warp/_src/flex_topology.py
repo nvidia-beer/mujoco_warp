@@ -431,6 +431,7 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
   m.flex_elemlayer = wp.zeros(nt, dtype=int)
   _connectivity(m, lengths)
   m.efm_K_blockadr = wp.empty(2 * m.nflexedge + m.nflexvert, dtype=wp.vec3i)
+  m.efm_K_xyzcount = wp.empty(m.nv if derivative.xyz_pack_slots(m) else 0, dtype=int)
   derivative.index_xyz_blocks(m)
 
   d = copy(d)

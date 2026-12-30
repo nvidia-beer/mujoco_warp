@@ -1108,6 +1108,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_K_rowadr = efm_d.efm_K_rowadr if efm_d else np.zeros(mjm.nv, dtype=np.int32)
   m.efm_K_colind = efm_d.efm_K_colind if (efm_d and efm_d.efm_K_colind is not None) else np.zeros(0, dtype=np.int32)
   m.efm_K_blockadr = None
+  m.efm_K_xyzcount = None
   index_xyz = (
     m.nv >= 4096 and m.nefmK > 0 and not m.efm_general_csr and m.has_3d_flex and not mjm.nflexnode and wp.get_device().is_cuda
   )
@@ -2087,6 +2088,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       "nefm_3dof": len(m.efm_L_dofid),
       "nefm_bt_adr": len(m.efm_BT_adr),
       "nefm_xyz": 2 * m.nflexedge + m.nflexvert if index_xyz else 0,
+      "nefm_xyz_rows": m.nv if wp.get_device().is_cuda and derivative.xyz_pack_slots(m) else 0,
     }
   )
   for f in dataclasses.fields(types.Model):
@@ -2094,7 +2096,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
       batch_size = batch_sizes.get(f.name, 1)
       setattr(m, f.name, _create_array(getattr(m, f.name), f.type, sizes, batch_size))
 
-  if index_xyz:
+  if index_xyz or m.efm_K_xyzcount.size:
     derivative.index_xyz_blocks(m)
   if device_ancestors:
     wp.launch(

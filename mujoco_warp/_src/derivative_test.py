@@ -42,6 +42,34 @@ def _assert_eq(a, b, name):
 
 
 class DerivativeTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_xyz_packing_matches_csr(self, nworld):
+    """Triples use shared topology, with separate values and arbitrary unaligned CSR tails."""
+    rows = [[], [1, 3], [0, 1, 2, 4, 6, 8, 9, 10, 11], list(range(36))] + [[2, 3, 4, 11]] * 32
+    slots = 10
+    nnz = np.array([len(row) for row in rows], dtype=np.int32)
+    offsets = np.cumsum(nnz, dtype=np.int32) - nnz
+    columns = np.concatenate(rows).astype(np.int32)
+    csr = [wp.array(arr) for arr in (nnz, offsets, columns)]
+    count = wp.full(len(rows), -1, dtype=int)
+    wp.launch(derivative._count_stiffness_xyz, len(rows), [*csr, slots], [count])
+    np.testing.assert_array_equal(count.numpy(), [0, 0, 1, slots] + [1] * 32)
+    rng = np.random.default_rng(72)
+    shape = (nworld, len(rows))
+    packed = wp.full((nworld, slots, len(rows)), wp.vec4(wp.inf), dtype=wp.vec4)
+    x = wp.array(rng.normal(size=shape).astype(np.float32))
+    diag = wp.array(rng.normal(size=shape).astype(np.float32))
+    for _ in range(2):
+      values = wp.array(rng.normal(size=(nworld, len(columns))).astype(np.float32))
+      wp.launch(derivative._pack_stiffness_xyz, (*shape, 8), [csr[1], csr[2], count, values], [packed])
+      expected, actual = wp.zeros_like(x), wp.zeros_like(x)
+      inputs = [*csr, diag, values, x, None]
+      wp.launch(derivative._eff_mul_diag_and_csr(False, False), shape, [*inputs, None, None], [expected])
+      wp.launch(derivative._eff_mul_diag_and_csr(False, True), shape, [*inputs, packed, count], [actual])
+      np.testing.assert_allclose(actual.numpy(), expected.numpy(), atol=1e-5, rtol=1e-5)
+      if nworld == 2:
+        self.assertFalse(np.allclose(actual.numpy()[0], actual.numpy()[1]))
+
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
     """Affine velocity gains use their mapped control and its limits, matching C."""

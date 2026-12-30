@@ -2852,33 +2852,57 @@ def _eff_mul_diag(check_skip: bool):
   return kernel
 
 
+def xyz_pack_slots(m: Model) -> int:
+  """Bound scratch by CSR size and keep packed FP32 column indices exact."""
+  if not (4096 <= m.nv <= 2**24 and m.nefmK >= 12 * m.nv):
+    return 0
+  return min(32, 2 * m.nefmK // (3 * m.nv))
+
+
 @wp.kernel(module="unique", enable_backward=False)
-def _pack_stiffness_xyz(
+def _count_stiffness_xyz(
   # Model:
   efm_K_rownnz: wp.array[int],
   efm_K_rowadr: wp.array[int],
   efm_K_colind: wp.array[int],
-  # Data in:
-  efm_K_val_in: wp.array2d[float],
+  # In:
+  slots: int,
   # Out:
-  packed_out: wp.array3d[wp.vec4],
-  counts_out: wp.array2d[int],
+  counts_out: wp.array[int],
 ):
-  """Transpose XYZ triples for contiguous reads across neighboring rows in repeated PCG matvecs."""
-  worldid, row = wp.tid()
+  """The CSR column pattern is independent of world and fixed until the next topology change."""
+  row = wp.tid()
   start = efm_K_rowadr[row]
   count = int(0)
-  for j in range(wp.min(efm_K_rownnz[row] // 3, packed_out.shape[1])):
+  for j in range(wp.min(efm_K_rownnz[row] // 3, slots)):
     k = start + 3 * j
     col = efm_K_colind[k]
     # Arbitrary joints and unusually long tails stay in the original CSR.
     if efm_K_colind[k + 1] != col + 1 or efm_K_colind[k + 2] != col + 2:
       break
-    packed_out[worldid, j, row] = wp.vec4(
-      efm_K_val_in[worldid, k], efm_K_val_in[worldid, k + 1], efm_K_val_in[worldid, k + 2], float(col)
-    )
     count += 1
-  counts_out[worldid, row] = count
+  counts_out[row] = count
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pack_stiffness_xyz(
+  # Model:
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  efm_K_xyzcount: wp.array[int],
+  # Data in:
+  efm_K_val_in: wp.array2d[float],
+  # Out:
+  packed_out: wp.array3d[wp.vec4],
+):
+  """Cooperate on each CSR row, transposing its triples for repeated PCG products."""
+  worldid, row, lane = wp.tid()
+  start = efm_K_rowadr[row]
+  for j in range(lane, efm_K_xyzcount[row], 8):
+    k = start + 3 * j
+    packed_out[worldid, j, row] = wp.vec4(
+      efm_K_val_in[worldid, k], efm_K_val_in[worldid, k + 1], efm_K_val_in[worldid, k + 2], float(efm_K_colind[k])
+    )
 
 
 @wp.func
@@ -2893,10 +2917,10 @@ def _packed_row(
   k_val: wp.array2d[float],
   vec: wp.array2d[float],
   packed: wp.array3d[wp.vec4],
-  counts: wp.array2d[int],
+  counts: wp.array[int],
 ):
   s = diag[worldid, row] * vec[worldid, row]
-  count = counts[worldid, row]
+  count = counts[row]
   for group in range(count // 4):
     for slot in range(4):
       v = packed[worldid, 4 * group + slot, row]
@@ -2932,7 +2956,7 @@ def _pcg_xyz_product(
   p_in: wp.array2d[float],
   done_in: wp.array[bool],
   packed_in: wp.array3d[wp.vec4],
-  counts_in: wp.array2d[int],
+  counts_in: wp.array[int],
   # Out:
   ap_out: wp.array2d[float],
   pap_out: wp.array2d[float],
@@ -2973,7 +2997,7 @@ def _eff_mul_diag_and_csr(check_skip: bool, packed: bool):
     vec_in: wp.array2d[float],
     skip_in: wp.array[bool],
     packed_in: wp.array3d[wp.vec4],
-    counts_in: wp.array2d[int],
+    counts_in: wp.array[int],
     # Out:
     res_out: wp.array2d[float],
   ):
@@ -3167,6 +3191,12 @@ def _xyz_block_addresses(
 
 def index_xyz_blocks(m: Model):
   """The sparsity stays fixed between edits; only the block values change each step."""
+  wp.launch(
+    _count_stiffness_xyz,
+    dim=m.efm_K_xyzcount.size,
+    inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, xyz_pack_slots(m)],
+    outputs=[m.efm_K_xyzcount],
+  )
   wp.launch(
     _xyz_block_addresses,
     dim=m.efm_K_blockadr.size,
@@ -6443,16 +6473,13 @@ def eff_solve(m: Model, d: Data, qacc: wp.array2d[float], qfrc: Optional[wp.arra
     grid = (d.nworld, min(width, (m.nv + width - 1) // width))
     partial = wp.empty(grid, dtype=float)
     rr = wp.empty(grid, dtype=float)
-    # One FP32 lane stores the first column index exactly for nv <= 2**24.
-    # Bound scratch by a constant multiple of the existing sparse storage.
-    if m.nv <= 2**24 and m.nefmK >= 12 * m.nv and max_it >= 8:
-      slots = min(32, 2 * m.nefmK // (3 * m.nv))
-      packed_k = (wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4), wp.empty((d.nworld, m.nv), dtype=int))
+    if m.efm_K_xyzcount.size and max_it >= 8:
+      packed_k = (wp.empty((d.nworld, xyz_pack_slots(m), m.nv), dtype=wp.vec4), m.efm_K_xyzcount)
       wp.launch(
         _pack_stiffness_xyz,
-        dim=(d.nworld, m.nv),
-        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val],
-        outputs=list(packed_k),
+        dim=(d.nworld, m.nv, 8),
+        inputs=[m.efm_K_rowadr, m.efm_K_colind, m.efm_K_xyzcount, d.efm_K_val],
+        outputs=[packed_k[0]],
       )
     # _constraint_prefix certifies the same diagonal mass layout for the
     # trailing solid as for a bare XYZ flex. Keep global K indices in both.
