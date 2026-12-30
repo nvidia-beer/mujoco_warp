@@ -4780,6 +4780,8 @@ def independent_metric_block(m: types.Model, d: types.Data) -> types.Model | Non
     and m.opt.solver == types.SolverType.CG
     and m.is_sparse
     and m.opt.disableflags & types.DisableBit.WARMSTART
+    # A custom preconditioner may couple the two blocks even for a zero prefix RHS.
+    and (m.callback.eff_preconditioner is None or getattr(m.callback.eff_preconditioner, "preserves_zero_prefix", False))
     and not (m.has_non_simple_flex or m.efm0_active or m.efm_chol_active)
     and not (m.opt.enableflags & types.EnableBit.SLEEP)
     and not m.opt.deterministic

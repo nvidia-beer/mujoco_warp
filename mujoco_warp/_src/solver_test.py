@@ -393,6 +393,11 @@ class SolverTest(parameterized.TestCase):
     p = m.efm_constraint_nv
     self.assertEqual(p, m.nv - 3 * 1440)
     m.opt.run_collision_detection = False
+    m.callback.eff_preconditioner = lambda model, data, rhs, mul, base: base
+    self.assertIsNone(solver.independent_metric_block(m, d))
+    m.callback.eff_preconditioner.preserves_zero_prefix = True
+    self.assertEqual(solver.independent_metric_block(m, d).nv, p)
+    m.callback.eff_preconditioner = None
     self.assertEqual(solver.independent_metric_block(m, d).nv, p)
     loads = np.zeros((nworld, m.nv), dtype=np.float32)
     loads[:, 0] = 0.04 * np.arange(1, nworld + 1)

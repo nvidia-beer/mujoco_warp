@@ -1218,7 +1218,10 @@ class Callback:
       ``mul(out, vec)`` applies the effective metric. Return a fixed SPD operator
       with the signature of ``base(out, vec, skip)``; skip is a done mask or None.
       Setup runs once per iterative solve. The operator must be graph capturable
-      and allocate no memory inside the conditional loop.
+      and allocate no memory inside the conditional loop. A factory may set
+      ``preserves_zero_prefix = True`` to enable independent block solves only if
+      it preserves zeros in the first ``m.efm_constraint_nv`` entries throughout
+      setup and application for a right-hand side with that prefix zero.
   """
 
   passive: Callable | None = None
