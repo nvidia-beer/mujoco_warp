@@ -3171,6 +3171,7 @@ class IOTest(parameterized.TestCase):
     model = spec.compile()
     m = mjwarp.put_model(model)
     p = m.flex_rebuild_prefix
+    self.assertTrue(p.certified)
     self.assertEqual(p.nv, m.efm_constraint_nv)
     self.assertEqual(p.nq, p.nv + 1)
     self.assertEqual(p.ntree, model.ntree - 8)
@@ -3181,7 +3182,7 @@ class IOTest(parameterized.TestCase):
     self.assertEqual(p.nefmdof, m.nefmdof - 8)
     model.flex_plasticadr[-1] = 0
     self.assertEqual(io._constraint_prefix(model), p.nv)
-    self.assertIsNone(mjwarp.put_model(model).flex_rebuild_prefix)
+    self.assertFalse(mjwarp.put_model(model).flex_rebuild_prefix.certified)
 
   # TODO(team): remove once mujoco >= 4.1.1 is required.
   @absltest.skipIf(not util_pkg.check_version("mujoco>=4.1.1"), "Requires MuJoCo >= 4.1.1")

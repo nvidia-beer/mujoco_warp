@@ -1408,6 +1408,7 @@ class Callback:
 class FlexPrefix:
   """Compiled spans to retain when replacing the trailing XYZ solid."""
 
+  certified: bool = False
   ntree: int = 0
   njnt: int = 0
   nq: int = 0
@@ -1857,7 +1858,7 @@ class Model:
     # warp only fields:
     nefmK: number of non-zeros in effective flex stiffness matrix
     efm_constraint_nv: size of independent leading equality block, or nv if not certified
-    flex_rebuild_prefix: immutable spans preceding a replaceable XYZ solid, or None if uncertified
+    flex_rebuild_prefix: eligibility and immutable spans preceding a replaceable XYZ solid
     nefmdof: number of covered flex vertex triples
     nefmL: number of non-zeros in 1D rod effective Cholesky factor
     nefmBT: number of off-diagonal 3x3 blocks in 1D rod effective Cholesky factor
@@ -2562,7 +2563,7 @@ class Model:
   # warp only fields:
   nefmK: int
   efm_constraint_nv: int
-  flex_rebuild_prefix: FlexPrefix | None
+  flex_rebuild_prefix: FlexPrefix
   nefmdof: int
   nefmL: int
   nefmBT: int

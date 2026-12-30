@@ -671,7 +671,7 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
   p = m.flex_rebuild_prefix
   if not m.has_1d_flex and m.nplastic:
     raise ValueError("Remeshing cannot resize plastic state outside a fixed rod prefix.")
-  if p is None:
+  if not p.certified:
     raise ValueError("Independent fixed trees must precede centered XYZ solids in body order.")
   if not (
     (p.nv == m.efm_constraint_nv if p.nflex else not (m.neq or d.njmax))

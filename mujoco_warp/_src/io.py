@@ -368,10 +368,10 @@ def _constraint_prefix(mjm: mujoco.MjModel) -> int:
   return int(mjm.body_dofadr[first])
 
 
-def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix | None:
+def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix:
   """Certify the editable suffix once at upload, before the arrays move to the device."""
   if not (m.has_flex_snh and m.nefmK and mjm.nbody == mjm.ntree + 1 and mjm.nC == mjm.nv):
-    return None
+    return types.FlexPrefix()
   first = mjm.nflex - 1 if m.has_1d_flex else 0
   n = mjm.nflexvert - int(mjm.flex_vertadr[first])
   nv = mjm.nv - 3 * n
@@ -392,17 +392,18 @@ def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefi
     or not np.array_equal(mjm.flex_vertbodyid[-n:], np.arange(mjm.nbody - n, mjm.nbody))
     or not np.array_equal(m.efm_dofid[-n:], np.arange(nv, mjm.nv, 3))
   ):
-    return None
+    return types.FlexPrefix()
 
   if first:
     # The metric partition alone does not guarantee that all prefix state can be retained.
     if nv != m.efm_constraint_nv or np.any(mjm.flex_dim[:first] != 1) or not np.isin(mjm.tree_dofnum[:-n], (1, 3, 6)).all():
-      return None
+      return types.FlexPrefix()
   elif mjm.neq or np.any(mjm.jnt_type[: mjm.njnt - 3 * n] != mujoco.mjtJoint.mjJNT_FREE) or np.any(mjm.body_ipos[1:-n]):
-    return None
+    return types.FlexPrefix()
 
   edge = int(mjm.flex_edgeadr[first])
   return types.FlexPrefix(
+    certified=True,
     ntree=mjm.ntree - n,
     njnt=mjm.njnt - 3 * n,
     nq=mjm.nq - 3 * n,
