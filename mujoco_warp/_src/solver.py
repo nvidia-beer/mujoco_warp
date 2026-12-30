@@ -5580,9 +5580,9 @@ def _update_gradient_init_h_sparse(
           if wp.static(READ_M):
             # sparse M is stored in the lower triangle; permuted order may flip dof_r and dof_c
             if wp.static(PERMUTED):
-              elemid = M_elemid[wp.max(dof_r, dof_c), wp.min(dof_r, dof_c)]
+              elemid = support.madr(M_elemid, wp.max(dof_r, dof_c), wp.min(dof_r, dof_c))
             else:
-              elemid = M_elemid[dof_c, dof_r]
+              elemid = support.madr(M_elemid, dof_c, dof_r)
             if elemid >= 0:
               h = M_in[worldid, elemid]
           # a DOF friction row (J = e_dof) has no JTDAJ block: it adds D to the diagonal while

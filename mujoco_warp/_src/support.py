@@ -42,6 +42,15 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
+@wp.func
+def madr(M_elemid: wp.array2d[int], row: int, col: int) -> int:
+  """Return the lower-triangular mass CSR address, or -1 for a structural zero."""
+  offset = row - col
+  if offset < 0 or offset >= M_elemid.shape[1]:
+    return -1
+  return M_elemid[row, offset]
+
+
 # TODO(team): kernel analyzer array slice?
 @wp.func
 def next_act(

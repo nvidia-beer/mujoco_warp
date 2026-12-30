@@ -699,7 +699,7 @@ def _qderiv_actuator_passive_actuation_sparse(nM: int, deterministic: bool = Fal
           continue
         dofj = moment_colind_in[worldid, rowadrj]
 
-        elemid = M_elemid[dofi, dofj]
+        elemid = support.madr(M_elemid, dofi, dofj)
         if elemid >= 0:
           contrib = moment_i * moment_j * vel
           wp.atomic_add(qDeriv_out[worldid], elemid, contrib)
@@ -893,7 +893,7 @@ def _qderiv_tendon_damping(nM: int, enable_sleep: bool = False, deterministic: b
         if Jj == 0.0:
           continue
         dofj = ten_J_colind[sparseid_j]
-        elemid = M_elemid[dofi, dofj]
+        elemid = support.madr(M_elemid, dofi, dofj)
         if elemid >= 0:
           wp.atomic_add(qDeriv_out[worldid], elemid, scale_Ji * Jj)
 

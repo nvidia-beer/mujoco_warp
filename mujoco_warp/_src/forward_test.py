@@ -1190,12 +1190,8 @@ class ForwardTest(parameterized.TestCase):
     mjw.deriv_smooth_vel(m, d, out_smooth_vel)
 
     mjw_qDeriv = np.zeros((m.nv, m.nv))
-    M_elemid = m.M_elemid.numpy()
-    for i in range(m.nv):
-      for j in range(m.nv):
-        madr = M_elemid[i, j]
-        if madr >= 0:
-          mjw_qDeriv[i, j] = out_smooth_vel.numpy()[0, madr]
+    rows = np.repeat(np.arange(mjm.nv), mjm.M_rownnz)
+    mjw_qDeriv[rows, mjm.M_colind] = out_smooth_vel.numpy()[0]
 
     mj_qDeriv = np.zeros((mjm.nv, mjm.nv))
     mujoco.mju_sparse2dense(mj_qDeriv, mjd.qDeriv, mjm.D_rownnz, mjm.D_rowadr, mjm.D_colind)

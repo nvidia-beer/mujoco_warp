@@ -1140,7 +1140,7 @@ def _actuator_vjp(deterministic: bool = False):
         if matrix_active:
           for j in range(start, end):
             col = moment_colind_in[w, j]
-            if M_elemid[wp.max(dof, col), wp.min(dof, col)] >= 0:
+            if support.madr(M_elemid, wp.max(dof, col), wp.min(dof, col)) >= 0:
               slope_bar += dt * (moment * adj_efc_Ma[w, dof]) * (actuator_moment_in[w, j] * qacc_step_in[w, col])
     grads = wp.grad(_actuator_contract)(
       actuator_length_in[w, uid],

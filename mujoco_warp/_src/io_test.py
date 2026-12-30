@@ -32,6 +32,7 @@ from mujoco_warp import ConeType
 from mujoco_warp import IntegratorType
 from mujoco_warp import test_data
 from mujoco_warp._src import io
+from mujoco_warp._src import support
 from mujoco_warp._src import types
 from mujoco_warp._src import util_pkg
 from mujoco_warp._src import warp_util
@@ -446,7 +447,44 @@ _MESH_RANDOMIZE_XML = """
 """
 
 
+@wp.kernel
+def _expand_madr(M_elemid: wp.array2d[int], addresses_out: wp.array2d[int]):
+  i, j = wp.tid()
+  addresses_out[i, j] = support.madr(M_elemid, i, j)
+
+
 class IOTest(parameterized.TestCase):
+  def test_banded_mass_lookup(self):
+    """Check missing entries both inside a branched tree and between independent trees."""
+    mjm, _, m, _ = test_data.fixture(
+      xml="""
+      <mujoco>
+        <default><geom size=".01" contype="0" conaffinity="0"/></default>
+        <worldbody>
+          <replicate count="2" offset=".1 0 0">
+            <body>
+              <joint/><geom/>
+              <body pos="0 .04 0"><joint/><geom/></body>
+              <body pos="0 -.04 0"><joint/><geom/></body>
+            </body>
+          </replicate>
+        </worldbody>
+      </mujoco>
+      """
+    )
+    self.assertEqual(m.M_elemid.shape, (6, 3))
+    actual = wp.empty((mjm.nv, mjm.nv), dtype=int)
+    wp.launch(_expand_madr, dim=actual.shape, inputs=[m.M_elemid], outputs=[actual])
+    expected = np.full(actual.shape, -1, dtype=np.int32)
+    expected[np.repeat(np.arange(mjm.nv), mjm.M_rownnz), mjm.M_colind] = np.arange(mjm.nC)
+    np.testing.assert_array_equal(actual.numpy(), expected)
+
+    # Dense gathers mirror the lower triangle and use nC as the zero sentinel.
+    (tile,) = m.M_tiles
+    symmetric = np.maximum(expected, expected.T)
+    blocks = np.stack([symmetric[i : i + tile.size, i : i + tile.size] for i in tile.adr.numpy()])
+    np.testing.assert_array_equal(tile.elemid.numpy(), np.where(blocks < 0, mjm.nC, blocks).ravel())
+
   @parameterized.named_parameters(
     dict(
       testcase_name="control_timestamps",

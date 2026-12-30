@@ -1898,8 +1898,8 @@ class DerivativeTest(parameterized.TestCase):
       mj_out = 0.5 * (mj_out + mj_out.T)
     name = f"M - dt * qDeriv (fluid {scenario})"
     if jacobian == mujoco.mjtJacobian.mjJAC_SPARSE:
-      mask = m.M_elemid.numpy() >= 0
-      _assert_eq(mjw_out[mask], mj_out[mask], name)
+      rows = np.repeat(np.arange(mjm.nv), mjm.M_rownnz)
+      _assert_eq(mjw_out[rows, mjm.M_colind], mj_out[rows, mjm.M_colind], name)
     else:
       _assert_eq(mjw_out, mj_out, name)
 
