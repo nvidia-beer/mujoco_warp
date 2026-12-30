@@ -3441,6 +3441,37 @@ def _find_csr_col(rowadr: int, rownnz: int, target_col: int, colind: wp.array[in
   return -1
 
 
+@wp.func
+def _scatter_xyz_block(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # In:
+  world: int,
+  dof_i: int,
+  dof_j: int,
+  block: wp.mat33,
+  # Data out:
+  efm_K_val_out: wp.array2d[float],
+):
+  # XYZ rows normally share their column pattern. Search once, then verify the
+  # offset in each row before reusing it. Irregular rows keep scalar CSR lookup.
+  offset = _find_csr_col(efm_K_rowadr[dof_i], efm_K_rownnz[dof_i], dof_j, efm_K_colind) - efm_K_rowadr[dof_i]
+  for r in range(3):
+    start = efm_K_rowadr[dof_i + r]
+    width = efm_K_rownnz[dof_i + r]
+    idx = start + offset
+    if offset >= 0 and offset + 2 < width and efm_K_colind[idx] == dof_j and efm_K_colind[idx + 2] == dof_j + 2:
+      for c in range(3):
+        wp.atomic_add(efm_K_val_out, world, idx + c, block[r, c])
+    else:
+      for c in range(3):
+        col = _find_csr_col(start, width, dof_j + c, efm_K_colind)
+        if col >= 0:
+          wp.atomic_add(efm_K_val_out, world, col, block[r, c])
+
+
 @cache_kernel
 def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -3538,13 +3569,7 @@ def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, determinis
       block = wp.mat33(h[0], h[1], h[2], h[1], h[3], h[4], h[2], h[4], h[5])
       R_bi = math.quat_to_mat(xquat_in[worldid, bi])
       blkd = scale * (wp.transpose(R_bi) * block * R_bi)
-
-      for r in range(3):
-        row = dof_i + r
-        idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_i, efm_K_colind)
-        if idx >= 0:
-          for c in range(3):
-            wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
+      _scatter_xyz_block(efm_K_rownnz, efm_K_rowadr, efm_K_colind, worldid, dof_i, dof_i, blkd, efm_K_val_out)
 
   return kernel
 
@@ -3655,13 +3680,7 @@ def _eff_flex_stretch_stiff_edge(general_csr: bool, max_records: int, determinis
       h = flexedge_hessian_in[worldid, edgeid]
       block = wp.transpose(h) if side == 1 else h
       blkd = scale * (wp.transpose(math.quat_to_mat(xquat_in[worldid, bi])) * block * math.quat_to_mat(xquat_in[worldid, bj]))
-
-      for r in range(3):
-        row = dof_i + r
-        idx = _find_csr_col(efm_K_rowadr[row], efm_K_rownnz[row], dof_j, efm_K_colind)
-        if idx >= 0:
-          for c in range(3):
-            wp.atomic_add(efm_K_val_out, worldid, idx + c, blkd[r, c])
+      _scatter_xyz_block(efm_K_rownnz, efm_K_rowadr, efm_K_colind, worldid, dof_i, dof_j, blkd, efm_K_val_out)
 
   return kernel
 
@@ -4546,20 +4565,7 @@ def _eff_flex_interp_stiff(general_csr: bool, max_records: int, deterministic: b
       T_i_T = wp.transpose(math.quat_to_mat(xquat_in[worldid, bi])) * R
       T_j = RT * math.quat_to_mat(xquat_in[worldid, bj])
       blkd = iscale * (T_i_T * K_ij * T_j)
-      for r in range(3):
-        row = dof_i + r
-        rowadr = efm_K_rowadr[row]
-        rownnz = efm_K_rownnz[row]
-        idx0 = _find_csr_col(rowadr, rownnz, dof_j, efm_K_colind)
-        # Strictly increasing columns: dof_j at idx0 and dof_j+2 at idx0+2 implies contiguous.
-        if idx0 >= 0 and idx0 + 2 < rowadr + rownnz and efm_K_colind[idx0 + 2] == dof_j + 2:
-          for c in range(3):
-            wp.atomic_add(efm_K_val_out, worldid, idx0 + c, blkd[r, c])
-        else:
-          for c in range(3):
-            idx = idx0 if c == 0 else _find_csr_col(rowadr, rownnz, dof_j + c, efm_K_colind)
-            if idx >= 0:
-              wp.atomic_add(efm_K_val_out, worldid, idx, blkd[r, c])
+      _scatter_xyz_block(efm_K_rownnz, efm_K_rowadr, efm_K_colind, worldid, dof_i, dof_j, blkd, efm_K_val_out)
 
   return kernel
 

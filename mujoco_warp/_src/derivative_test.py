@@ -53,6 +53,21 @@ def _drag_dissipative_kernel(
   out[i] = derivative._drag_dissipative(deriv[i])
 
 
+@wp.kernel(enable_backward=False)
+def _scatter_test_block(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # In:
+  block_in: wp.array[wp.mat33],
+  # Data out:
+  efm_K_val_out: wp.array2d[float],
+):
+  w = wp.tid()
+  derivative._scatter_xyz_block(efm_K_rownnz, efm_K_rowadr, efm_K_colind, w, 0, 3, block_in[w], efm_K_val_out)
+
+
 class DerivativeTest(parameterized.TestCase):
   @parameterized.product(nworld=(1, 2), control=(-2.0, 0.2, 2.0), disable_clamp=(False, True))
   def test_smooth_vel_mapped_clamped_control(self, nworld, control, disable_clamp):
@@ -5852,6 +5867,28 @@ class DerivativeTest(parameterized.TestCase):
     self.assertEqual(m_b.nefm_tree_val, 24 * 666 + 1)
     self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
     self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
+
+  @parameterized.parameters(1, 2)
+  def test_scatter_xyz_irregular_rows(self, nworld):
+    """The same XYZ block can have shifted or missing columns in successive rows."""
+    blocks = np.arange(1, 9 * nworld + 1, dtype=np.float32).reshape(nworld, 3, 3)
+    for rows in ([[0, 3, 4, 5], [3, 4, 5], [3, 5]], [[], [0, 4, 5], [1, 2, 3, 4, 5]]):
+      widths = np.array([len(row) for row in rows], dtype=np.int32)
+      starts = np.cumsum(widths) - widths
+      cols = np.concatenate(rows).astype(np.int32)
+      expected = np.ones((nworld, cols.size), dtype=np.float32)
+      for r, row in enumerate(rows):
+        for i, col in enumerate(row):
+          if col >= 3:
+            expected[:, starts[r] + i] += blocks[:, r, col - 3]
+      values = wp.ones(expected.shape, dtype=float)
+      wp.launch(
+        _scatter_test_block,
+        dim=nworld,
+        inputs=[wp.array(a, dtype=int) for a in (widths, starts, cols)] + [wp.array(blocks, dtype=wp.mat33)],
+        outputs=[values],
+      )
+      np.testing.assert_array_equal(values.numpy(), expected)
 
   @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
   def test_packed_product_irregular_rows(self):
