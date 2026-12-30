@@ -5857,7 +5857,8 @@ class DerivativeTest(parameterized.TestCase):
   def test_packed_product_irregular_rows(self):
     """Keep nonconsecutive columns, incomplete triples and entries beyond the packed width."""
     rng = np.random.default_rng(7)
-    rows = [[0, 1, 2, 3, 6, 7, 8], [], [3, 5], list(range(9)), [0, 1, 2, 8], [6], [1, 4, 7], [], [0, 1, 2]]
+    rows = [[0, 1, 2, 3, 6, 7, 8], [], [3, 5], list(range(18)), [0, 1, 2, 8], [6], [1, 4, 7], [], [0, 1, 2]]
+    rows.extend([list(range(12)) + [13, 15, 17]] * 9)
     n = len(rows)
     nnz = np.array([len(row) for row in rows], dtype=np.int32)
     adr = np.cumsum(nnz) - nnz
@@ -5869,14 +5870,16 @@ class DerivativeTest(parameterized.TestCase):
       expected[:, i] += (p[:, row] * values[:, adr[i] : adr[i] + len(row)]).sum(axis=1)
     csr = [wp.array(a, dtype=int) for a in (nnz, adr, col)]
     val = wp.array(values)
-    packed = wp.empty((2, 2, n), dtype=wp.vec4)
-    wp.launch(derivative._pack_csr_triples, dim=(2, n, 8), inputs=[*csr, val], outputs=[packed])
+    packed = wp.empty((2, 5, n), dtype=wp.vec4)
+    limit = wp.full(n, packed.shape[1], dtype=int)
+    wp.launch(derivative._pack_csr_triples, dim=(2, n, 8), inputs=[*csr, val], outputs=[packed, limit])
+    np.testing.assert_array_equal(limit.numpy()[[0, 3, 6, 9]], [1, 5, 0, 4])
     ap = wp.full((2, n), wp.inf, dtype=float)
     dot = wp.full((2, 1), wp.inf, dtype=float)
     wp.launch_tiled(
       derivative._pcg_product_blocks,
       dim=(2, 1),
-      inputs=[*csr, wp.ones_like(ap), wp.zeros_like(ap), val, packed, wp.array(p), wp.zeros(2, dtype=bool)],
+      inputs=[*csr, wp.ones_like(ap), wp.zeros_like(ap), val, packed, limit, wp.array(p), wp.zeros(2, dtype=bool)],
       outputs=[ap, dot],
       block_dim=256,
     )

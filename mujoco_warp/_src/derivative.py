@@ -5253,6 +5253,7 @@ def _pack_csr_triples(
   efm_K_val_in: wp.array2d[float],
   # Out:
   packed_out: wp.array3d[wp.vec4],
+  limit_out: wp.array[int],
 ):
   """Transpose consecutive column triples for coalesced reads across adjacent rows."""
   w, row, lane = wp.tid()
@@ -5261,8 +5262,17 @@ def _pack_csr_triples(
     k = start + 3 * j
     c = efm_K_colind[k]
     if efm_K_colind[k + 1] != c + 1 or efm_K_colind[k + 2] != c + 2:
-      c = -1
+      # The column pattern is shared by every world. Emit the first gap once per solve.
+      if w == 0:
+        wp.atomic_min(limit_out, row, j)  # kernel_analyzer: ignore[atomic]
+      break
     packed_out[w, j, row] = wp.vec4(efm_K_val_in[w, k], efm_K_val_in[w, k + 1], efm_K_val_in[w, k + 2], float(c))
+
+
+@wp.func
+def _add_triple(s: float, v: wp.vec4, p: wp.array2d[float], w: int) -> float:
+  c = int(v[3])
+  return s + v[0] * p[w, c] + v[1] * p[w, c + 1] + v[2] * p[w, c + 2]
 
 
 @wp.kernel(module="unique", enable_backward=False)
@@ -5277,6 +5287,7 @@ def _pcg_product_blocks(
   efm_K_val_in: wp.array2d[float],
   # In:
   packed_in: wp.array3d[wp.vec4],
+  limit_in: wp.array[int],
   p_in: wp.array2d[float],
   done_in: wp.array[bool],
   # Out:
@@ -5293,19 +5304,16 @@ def _pcg_product_blocks(
     p = p_in[w, i]
     s = efm_diag_in[w, i] * p
     nnz = efm_K_rownnz[i]
-    consumed = int(0)
-    for j in range(wp.min(nnz // 3, packed_in.shape[1])):
-      v = packed_in[w, j, i]
-      c = int(v[3])
-      if c < 0:
-        break
-      s += v[0] * p_in[w, c]
-      s += v[1] * p_in[w, c + 1]
-      s += v[2] * p_in[w, c + 2]
-      consumed += 3
+    count = wp.min(nnz // 3, limit_in[i])
+    # Issue several independent gathers while preserving the order of the row sum.
+    for group in range(count // 4):
+      for slot in range(4):
+        s = _add_triple(s, packed_in[w, 4 * group + slot, i], p_in, w)
+    for j in range(4 * (count // 4), count):
+      s = _add_triple(s, packed_in[w, j, i], p_in, w)
     # Irregular columns and arbitrarily long rows keep their original CSR order.
     start = efm_K_rowadr[i]
-    for k in range(start + consumed, start + nnz):
+    for k in range(start + 3 * count, start + nnz):
       s += efm_K_val_in[w, k] * p_in[w, efm_K_colind[k]]
     ap = M_in[w, i] * p + s
     ap_out[w, i] = ap
@@ -7866,11 +7874,12 @@ def eff_solve(
     old_rz = wp.empty(d.nworld, dtype=float)
     slots = min(32, 2 * m.nefmK // (3 * m.nv))
     packed = wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4)
+    limit = wp.full(m.nv, slots, dtype=int)
     wp.launch(
       _pack_csr_triples,
       dim=(d.nworld, m.nv, 8),
       inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val],
-      outputs=[packed],
+      outputs=[packed, limit],
     )
 
   def _pcg_iteration():
@@ -7878,7 +7887,7 @@ def eff_solve(
       wp.launch_tiled(
         _pcg_product_blocks,
         dim=grid,
-        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.M, d.efm_diag, d.efm_K_val, packed, efm_p, efm_done],
+        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.M, d.efm_diag, d.efm_K_val, packed, limit, efm_p, efm_done],
         outputs=[efm_Ap, pap],
         block_dim=width,
       )
