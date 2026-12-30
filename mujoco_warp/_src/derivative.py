@@ -7948,9 +7948,15 @@ def eff_solve(
       block_dim=m.block_dim.eff_pcg,
     )
 
+  def _pcg_pair():
+    # Amortize the graph condition, not the convergence test. A second
+    # iteration skips finished worlds and only executes within an even cap.
+    _pcg_iteration()
+    _pcg_iteration()
+
   if max_it > 0:
     if m.opt.graph_conditional:
-      wp.capture_while(efm_nsolving, while_body=_pcg_iteration)
+      wp.capture_while(efm_nsolving, while_body=_pcg_pair if parallel and max_it % 2 == 0 else _pcg_iteration)
     else:
       for _ in range(max_it):
         _pcg_iteration()

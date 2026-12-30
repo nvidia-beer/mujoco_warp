@@ -5933,6 +5933,22 @@ class DerivativeTest(parameterized.TestCase):
       if replay:
         np.testing.assert_array_equal(out.numpy()[0], 0)
 
+    # A nonconverged world must still report overflow at either an odd or
+    # even cap, independently of a zero-load world in the same batch.
+    loads.fill(0)
+    loads[0, ::13] = 0.01
+    rhs.assign(loads)
+    m.opt.tolerance.fill_(1e-12)
+    m.opt.warn_overflow &= ~types.OverflowType.ITERATIONS
+    for cap in (8, 9):
+      m.opt.iterations = cap
+      d.overflow.zero_()
+      derivative.eff_solve(m, d, out, qfrc=rhs, tol_floor=1e-12)
+      self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.ITERATIONS))
+      if nworld == 2:
+        self.assertEqual(int(d.overflow.numpy()[1]), 0)
+        np.testing.assert_array_equal(out.numpy()[1], 0)
+
   @parameterized.product(has_actuator=(False, True), use_skip=(False, True))
   def test_eff_pcg_fused_tiled_parity(self, has_actuator, use_skip):
     """Fused per-world PCG kernel matches MuJoCo C with optional actuators and per-world skip."""
