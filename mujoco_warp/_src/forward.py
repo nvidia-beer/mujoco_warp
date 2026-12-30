@@ -3763,8 +3763,11 @@ def launch_discrete_free_gyro(
   has_fluid = m.has_fluid and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
   has_skip = skip is not None
   skip_arr = skip if has_skip else d.nefc
+  # Direct simple flex vertices are world-welded or XYZ slides on static
+  # parents. Neither can belong to a free joint's tree. Keep the scan for cages.
+  scan_flex = m.has_non_simple_flex or (m.has_flex_stiff and m.nflexnode > 0)
   wp.launch_tiled(
-    _discrete_free_gyro_kernel(has_fluid, m.has_flex_stiff, is_inverse, m.is_sparse, has_skip),
+    _discrete_free_gyro_kernel(has_fluid, scan_flex, is_inverse, m.is_sparse, has_skip),
     dim=(d.nworld, m.body_freeadr.size),
     block_dim=m.block_dim.discrete_free_gyro,
     inputs=[
