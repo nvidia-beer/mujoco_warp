@@ -319,6 +319,18 @@ def _flex_simple(mjm: mujoco.MjModel, f: int) -> bool:
   return True
 
 
+def _cg_block_dim(nv: int, block: types.BlockDim) -> types.BlockDim:
+  """Choose launch widths from the current number of DOFs, including after resizing."""
+  width = max(32, min(256, ((nv + 31) // 32) * 32))
+  return dataclasses.replace(
+    block,
+    update_gradient_grad=width,
+    solve_search_update_cg=width,
+    solve_init_search_cg=width,
+    linesearch_iterative=256 if nv > 500 else types.BlockDim.linesearch_iterative,
+  )
+
+
 def _constraint_prefix(mjm: mujoco.MjModel) -> int:
   """Find an independent trailing XYZ flex with no equality or limit rows."""
   if (
@@ -357,35 +369,39 @@ def _constraint_prefix(mjm: mujoco.MjModel) -> int:
 
 
 def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix | None:
-  """Certify a replaceable solid at upload, before the model arrays move to the device."""
-  if not (m.has_flex_snh and m.nefmK and mjm.flex_dim[-1] == 3 and mjm.flex_centered[-1] and m.flex_simple[-1]):
+  """Certify the editable suffix once at upload, before the arrays move to the device."""
+  if not (m.has_flex_snh and m.nefmK and mjm.nbody == mjm.ntree + 1 and mjm.nC == mjm.nv):
     return None
-  n = int(mjm.flex_vertnum[-1])
+  first = mjm.nflex - 1 if m.has_1d_flex else 0
+  n = mjm.nflexvert - int(mjm.flex_vertadr[first])
   nv = mjm.nv - 3 * n
+  adr = mjm.flex_stiffnessadr[first:]
   if (
-    mjm.nbody != mjm.ntree + 1
-    or mjm.nC != mjm.nv
-    or mjm.flex_stiffnessadr[-1] != 0
-    or mjm.nflexstiffness != types.FLEX_STIFFNESS_3D * mjm.flex_elemnum[-1]
-    or mjm.flex_plasticadr[-1] >= 0
+    np.any(mjm.flex_dim[first:] != 3)
+    or np.any(mjm.flex_interp[first:])
+    or not mjm.flex_centered[first:].all()
+    or not m.flex_simple[first:].all()
+    or np.any(adr < 0)
+    or mjm.nflexstiffness != types.FLEX_STIFFNESS_3D * mjm.flex_elemnum[first:].sum()
+    or np.any(mjm.flex_stiffness[adr + 21] == 0)
+    or np.any(mjm.flex_plasticadr[first:] >= 0)
     or np.any(mjm.jnt_plasticadr[-3 * n :] >= 0)
+    or np.any(mjm.jnt_limited[-3 * n :])
+    or np.any(mjm.dof_frictionloss[-3 * n :])
+    or np.any(mjm.body_parentid)
+    or not np.array_equal(mjm.flex_vertbodyid[-n:], np.arange(mjm.nbody - n, mjm.nbody))
     or not np.array_equal(m.efm_dofid[-n:], np.arange(nv, mjm.nv, 3))
   ):
     return None
 
-  if mjm.nflex > 1:
+  if first:
     # The metric partition alone does not guarantee that all prefix state can be retained.
-    if nv != m.efm_constraint_nv or np.any(mjm.flex_dim[:-1] != 1) or not np.isin(mjm.tree_dofnum[:-n], (1, 3, 6)).all():
+    if nv != m.efm_constraint_nv or np.any(mjm.flex_dim[:first] != 1) or not np.isin(mjm.tree_dofnum[:-n], (1, 3, 6)).all():
       return None
-  elif (
-    mjm.neq
-    or np.any(mjm.body_parentid)
-    or np.any(mjm.jnt_type[: mjm.njnt - 3 * n] != mujoco.mjtJoint.mjJNT_FREE)
-    or not np.array_equal(mjm.flex_vertbodyid, np.arange(mjm.nbody - n, mjm.nbody))
-  ):
+  elif mjm.neq or np.any(mjm.jnt_type[: mjm.njnt - 3 * n] != mujoco.mjtJoint.mjJNT_FREE) or np.any(mjm.body_ipos[1:-n]):
     return None
 
-  edge = int(mjm.flex_edgeadr[-1])
+  edge = int(mjm.flex_edgeadr[first])
   return types.FlexPrefix(
     ntree=mjm.ntree - n,
     njnt=mjm.njnt - 3 * n,
@@ -393,11 +409,11 @@ def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefi
     nv=nv,
     nM=int(mjm.dof_Madr[nv]),
     nD=int(mjm.D_rowadr[nv]),
-    nflex=mjm.nflex - 1,
-    nflexvert=int(mjm.flex_vertadr[-1]),
-    nflexelem=int(mjm.flex_elemadr[-1]),
-    nflexelemdata=int(mjm.flex_elemdataadr[-1]),
-    nflexelemedge=int(mjm.flex_elemedgeadr[-1]),
+    nflex=first,
+    nflexvert=int(mjm.flex_vertadr[first]),
+    nflexelem=int(mjm.flex_elemadr[first]),
+    nflexelemdata=int(mjm.flex_elemdataadr[first]),
+    nflexelemedge=int(mjm.flex_elemedgeadr[first]),
     nflexedge=edge,
     nJfe=int(mjm.flexedge_J_rowadr[edge]),
     nefmK=int(m.efm_K_rowadr[nv]),
@@ -1537,14 +1553,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   )
   m.mesh_hullvert_p75 = hull_verts[(3 * len(hull_verts) - 1) // 4] if hull_verts else 0
   m.mesh_hullvert_max = hull_verts[-1] if hull_verts else 0
-  m.block_dim = types.BlockDim()
-  # Derive CG solver block_dim from nv: clamp(round_up_to_32(nv), 32, 256)
-  _nv_block = max(32, min(256, ((mjm.nv + 31) // 32) * 32))
-  m.block_dim.update_gradient_grad = _nv_block
-  m.block_dim.solve_search_update_cg = _nv_block
-  m.block_dim.solve_init_search_cg = _nv_block
-  if mjm.nv > 500:
-    m.block_dim.linesearch_iterative = 256
+  m.block_dim = _cg_block_dim(mjm.nv, types.BlockDim())
   m.is_sparse = is_sparse(mjm)
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.flg_gravcomp = np.array([int(np.any(mjm.body_gravcomp[1:] != 0))], dtype=np.int32)

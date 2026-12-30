@@ -1414,6 +1414,14 @@ def _compute_jacr(cdof_clip: wp.spatial_vector, affect: int) -> wp.vec3:
 
 
 @wp.func
+def _dof_affects_body(dof_bodyid: wp.array[int], body_isdofancestor: wp.array2d[int], bodyid: int, dofid: int) -> bool:
+  # Device rebuilds keep only the fixed prefix. Every omitted tree has exactly one body.
+  if bodyid >= body_isdofancestor.shape[0] or dofid >= body_isdofancestor.shape[1]:
+    return dof_bodyid[dofid] == bodyid
+  return body_isdofancestor[bodyid, dofid] != 0
+
+
+@wp.func
 def jac_dof(
   # Model:
   body_parentid: wp.array[int],
@@ -1429,7 +1437,7 @@ def jac_dof(
   dofid: int,
   worldid: int,
 ) -> Tuple[wp.vec3, wp.vec3]:
-  if body_isdofancestor[bodyid, dofid] == 0:
+  if not _dof_affects_body(dof_bodyid, body_isdofancestor, bodyid, dofid):
     return wp.vec3(0.0), wp.vec3(0.0)
 
   offset = point - wp.vec3(subtree_com_in[worldid, body_rootid[bodyid]])
@@ -1544,7 +1552,7 @@ def jac_dot_dof(
   dofid: int,
   worldid: int,
 ) -> Tuple[wp.vec3, wp.vec3]:
-  if body_isdofancestor[bodyid, dofid] == 0:
+  if not _dof_affects_body(dof_bodyid, body_isdofancestor, bodyid, dofid):
     return wp.vec3(0.0), wp.vec3(0.0)
 
   com = subtree_com_in[worldid, body_rootid[bodyid]]
