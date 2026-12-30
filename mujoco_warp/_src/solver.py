@@ -5912,7 +5912,7 @@ def _add_rod_twist_metric_dense(enable_sleep: bool = False, permuted: bool = Fal
     # Out:
     h_out: wp.array3d[float],
   ):
-    worldid, flexid = wp.tid()
+    worldid, flexid, lane = wp.tid()
     if ctx_done_in[worldid]:
       return
     if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
@@ -5926,7 +5926,8 @@ def _add_rod_twist_metric_dense(enable_sleep: bool = False, permuted: bool = Fal
     if scale_f <= 0.0 or nhinge <= 0:
       return
     eadr = flex_rod_edgeadr[flexid]
-    for hi in range(nhinge):
+    # Distinct hinges own distinct off-diagonal entries, even after permutation.
+    for hi in range(lane, nhinge, wp.block_dim()):
       kt = flex_bending[b_adr + 1 + types.ROD_HINGE_SIZE * hi + 8]
       if kt <= 0.0:
         continue
@@ -8225,9 +8226,10 @@ def _add_discrete_metric_h(
       outputs=[h],
     )
   if m.nflexrodedge > 0 and _has_passive(m):
-    wp.launch(
+    wp.launch_tiled(
       _add_rod_twist_metric_dense(enable_sleep, permuted),
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,

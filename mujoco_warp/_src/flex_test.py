@@ -9581,6 +9581,8 @@ class FlexRodBendingTest(parameterized.TestCase):
         d.plastic.assign(state)
       wp.capture_launch(capture.graph)
       result = d.plastic.numpy()
+      shift = d.efm_c.numpy()
+      velocity = d.qvel.numpy()
       for w in range(nworld):
         ref = mujoco.MjData(mjm)
         ref.qpos[:] = pos[w]
@@ -9588,6 +9590,8 @@ class FlexRodBendingTest(parameterized.TestCase):
         ref.plastic[:] = state[w]
         mujoco.mj_step(mjm, ref)
         np.testing.assert_allclose(result[w], ref.plastic, atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(shift[w], ref.efm_c, atol=1e-7, rtol=1e-4)
+        np.testing.assert_allclose(velocity[w], ref.qvel, atol=1e-5, rtol=1e-4)
       if nworld == 2:
         self.assertFalse(np.allclose(result[0], result[1]))
 

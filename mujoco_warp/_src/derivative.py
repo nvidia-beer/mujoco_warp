@@ -2369,7 +2369,7 @@ def _eff_diag_stiff(
     efm_diag_out[worldid, dofid] = h * k
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def _eff_rod_ktheta_stiff(
   # Model:
   opt_timestep: wp.array[float],
@@ -2386,19 +2386,48 @@ def _eff_rod_ktheta_stiff(
   efm_diag_out: wp.array2d[float],
 ):
   """Adds 1D DER rod twist-angle bending stiffness h*ktheta to efm_diag."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if flex_rigid[flexid] or not flex_rod_has_twist[flexid] or not flex_rod_chain_ok_in[worldid, flexid]:
     return
   h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
   eadr = flex_rod_edgeadr[flexid]
   nedge = flex_rod_edgenum[flexid]
-  for e in range(nedge):
+  for e in range(lane, nedge, wp.block_dim()):
     jnt = flex_rodedge_jnt[eadr + e]
     if jnt >= 0:
       efm_diag_out[worldid, jnt_dofadr[jnt]] += h_dt * flex_rodedge_ktheta_in[worldid, eadr + e]
 
 
-@wp.kernel
+@wp.func
+def _rod_twist_product(
+  # Model:
+  jnt_dofadr: wp.array[int],
+  flex_bending: wp.array[float],
+  flex_rodedge_jnt: wp.array[int],
+  # In:
+  vec_in: wp.array2d[float],
+  world: int,
+  b_adr: int,
+  eadr: int,
+  nhinge: int,
+  edge: int,
+  dof: int,
+  scale: float,
+  result: float,
+) -> float:
+  # Each twist joint owns one edge. Gather its two incident hinges in chain order,
+  # retaining the fixed zero boundary value at a clamped end.
+  value = vec_in[world, dof]
+  for hi in range(wp.max(0, edge - 1), wp.min(nhinge, edge + 1)):
+    kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
+    if kt > 0.0:
+      other = flex_rodedge_jnt[eadr + 2 * hi + 1 - edge]
+      neighbour = vec_in[world, jnt_dofadr[other]] if other >= 0 else 0.0
+      result += scale * 2.0 * kt * (value - neighbour)
+  return result
+
+
+@wp.kernel(module="unique")
 def _eff_rod_twist_shift(
   # Model:
   opt_timestep: wp.array[float],
@@ -2417,7 +2446,7 @@ def _eff_rod_twist_shift(
   efm_c_out: wp.array2d[float],
 ):
   """Applies 1D DER rod torsional coupling velocity shift -h*2*kt*(qvel[dof1] - qvel[dof0])."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if (opt_disableflags & DisableBit.SPRING) != 0:
     return
   if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
@@ -2426,26 +2455,27 @@ def _eff_rod_twist_shift(
   b_adr = flex_bendingadr[flexid]
   nhinge = int(flex_bending[b_adr])
   eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
-    kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
-    if kt <= 0.0:
-      continue
-    jnt0 = flex_rodedge_jnt[eadr + hi]
-    jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-    dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-    dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-    if dof0 < 0 and dof1 < 0:
-      continue
-    w0 = qvel_in[worldid, dof0] if dof0 >= 0 else 0.0
-    w1 = qvel_in[worldid, dof1] if dof1 >= 0 else 0.0
-    ckv = h_dt * 2.0 * kt * (w1 - w0)
-    if dof1 >= 0:
-      efm_c_out[worldid, dof1] -= ckv
-    if dof0 >= 0:
-      efm_c_out[worldid, dof0] += ckv
+  for e in range(lane, flex_rod_edgenum[flexid], wp.block_dim()):
+    joint = flex_rodedge_jnt[eadr + e]
+    if joint >= 0:
+      dof = jnt_dofadr[joint]
+      efm_c_out[worldid, dof] = _rod_twist_product(
+        jnt_dofadr,
+        flex_bending,
+        flex_rodedge_jnt,
+        qvel_in,
+        worldid,
+        b_adr,
+        eadr,
+        nhinge,
+        e,
+        dof,
+        -h_dt,
+        efm_c_out[worldid, dof],
+      )
 
 
-@wp.kernel
+@wp.kernel(module="unique")
 def _eff_add_rod_twist_qH_diag(
   # Model:
   opt_timestep: wp.array[float],
@@ -2465,7 +2495,7 @@ def _eff_add_rod_twist_qH_diag(
   qH_out: wp.array2d[float],
 ):
   """Adds 1D DER rod torsional coupling diagonals to qH."""
-  worldid, flexid = wp.tid()
+  worldid, flexid, lane = wp.tid()
   if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
     return
   h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
@@ -2477,21 +2507,18 @@ def _eff_add_rod_twist_qH_diag(
   if scale_f <= 0.0 or nhinge <= 0:
     return
   eadr = flex_rod_edgeadr[flexid]
-  for hi in range(nhinge):
-    kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
-    if kt <= 0.0:
+  for e in range(lane, flex_rod_edgenum[flexid], wp.block_dim()):
+    joint = flex_rodedge_jnt[eadr + e]
+    if joint < 0:
       continue
-    jnt0 = flex_rodedge_jnt[eadr + hi]
-    jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-    dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-    dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-    if dof0 < 0 and dof1 < 0:
-      continue
-    scale = scale_f * 2.0 * kt
-    if dof0 >= 0:
-      qH_out[worldid, M_rowadr[dof0] + M_rownnz[dof0] - 1] += scale
-    if dof1 >= 0:
-      qH_out[worldid, M_rowadr[dof1] + M_rownnz[dof1] - 1] += scale
+    dof = jnt_dofadr[joint]
+    adr = M_rowadr[dof] + M_rownnz[dof] - 1
+    diag = qH_out[worldid, adr]
+    for hi in range(wp.max(0, e - 1), wp.min(nhinge, e + 1)):
+      kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
+      if kt > 0.0:
+        diag += scale_f * 2.0 * kt
+    qH_out[worldid, adr] = diag
 
 
 @cache_kernel
@@ -2516,7 +2543,7 @@ def _eff_mul_add_rod_twist(check_skip: bool):
     # Out:
     res_out: wp.array2d[float],
   ):
-    worldid, flexid = wp.tid()
+    worldid, flexid, lane = wp.tid()
     if wp.static(check_skip):
       if skip_in[worldid]:
         return
@@ -2531,23 +2558,24 @@ def _eff_mul_add_rod_twist(check_skip: bool):
     if scale_f <= 0.0 or nhinge <= 0:
       return
     eadr = flex_rod_edgeadr[flexid]
-    for hi in range(nhinge):
-      kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
-      if kt <= 0.0:
-        continue
-      jnt0 = flex_rodedge_jnt[eadr + hi]
-      jnt1 = flex_rodedge_jnt[eadr + hi + 1]
-      dof0 = jnt_dofadr[jnt0] if jnt0 >= 0 else -1
-      dof1 = jnt_dofadr[jnt1] if jnt1 >= 0 else -1
-      if dof0 < 0 and dof1 < 0:
-        continue
-      v0 = vec_in[worldid, dof0] if dof0 >= 0 else 0.0
-      v1 = vec_in[worldid, dof1] if dof1 >= 0 else 0.0
-      dv = scale_f * 2.0 * kt * (v1 - v0)
-      if dof1 >= 0:
-        res_out[worldid, dof1] += dv
-      if dof0 >= 0:
-        res_out[worldid, dof0] -= dv
+    for e in range(lane, flex_rod_edgenum[flexid], wp.block_dim()):
+      joint = flex_rodedge_jnt[eadr + e]
+      if joint >= 0:
+        dof = jnt_dofadr[joint]
+        res_out[worldid, dof] = _rod_twist_product(
+          jnt_dofadr,
+          flex_bending,
+          flex_rodedge_jnt,
+          vec_in,
+          worldid,
+          b_adr,
+          eadr,
+          nhinge,
+          e,
+          dof,
+          scale_f,
+          res_out[worldid, dof],
+        )
 
   return kernel
 
@@ -6003,9 +6031,10 @@ def eff_shift(m: Model, d: Data):
 
   # ktheta was cached by passive.eval_rod_chains, which passive() runs before this in fwd_velocity
   if m.nflexrodedge > 0 and not (m.opt.disableflags & DisableBit.SPRING):
-    wp.launch(
+    wp.launch_tiled(
       _eff_rod_ktheta_stiff,
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.opt.timestep,
         m.jnt_dofadr,
@@ -6081,9 +6110,10 @@ def eff_shift(m: Model, d: Data):
     passive.flex_rod_mul(m, d, d.efm_c, d.qvel, s1_in=-1.0, s2_in=0.0, use_timestep=True, non_simple_only=False)
     passive.flex_stretch_mul(m, d, d.efm_c, d.qvel, s1_in=-1.0, s2_in=0.0, use_timestep=True, non_simple_only=False)
     if m.nflexrodedge > 0:
-      wp.launch(
+      wp.launch_tiled(
         _eff_rod_twist_shift,
         dim=(d.nworld, m.nflex),
+        block_dim=64,
         inputs=[
           m.opt.timestep,
           m.opt.disableflags,
@@ -6304,9 +6334,10 @@ def eff_actuation(m: Model, d: Data):
     )
 
   if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
-    wp.launch(
+    wp.launch_tiled(
       _eff_add_rod_twist_qH_diag,
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
@@ -6507,9 +6538,10 @@ def eff_mul_m(
       outputs=[res],
     )
   if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
-    wp.launch(
+    wp.launch_tiled(
       _eff_mul_add_rod_twist(check_skip),
       dim=(d.nworld, m.nflex),
+      block_dim=64,
       inputs=[
         m.opt.timestep,
         m.opt.disableflags,
@@ -7019,7 +7051,7 @@ def _eff_fold_tree_blk_rod_twist(max_records: int, deterministic: bool = False):
     # Out:
     tree_blk_val_out: wp.array2d[float],
   ):
-    worldid, flexid = wp.tid()
+    worldid, flexid, lane = wp.tid()
     if flex_rigid[flexid] or not support.rod_has_twist(flex_rod_has_twist, flexid):
       return
     h_dt = opt_timestep[worldid % opt_timestep.shape[0]]
@@ -7031,7 +7063,7 @@ def _eff_fold_tree_blk_rod_twist(max_records: int, deterministic: bool = False):
     if scale_f <= 0.0 or nhinge <= 0:
       return
     eadr = flex_rod_edgeadr[flexid]
-    for hi in range(nhinge):
+    for hi in range(lane, nhinge, wp.block_dim()):
       kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * hi + 8]
       if kt <= 0.0:
         continue
@@ -7325,9 +7357,10 @@ def eff_prec_fold(
       outputs=[tree_blk_val],
     )
     if m.nflexrodedge > 0 and not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER)):
-      wp.launch(
+      wp.launch_tiled(
         _eff_fold_tree_blk_rod_twist(m.nflexrodedge if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nflex),
+        block_dim=64,
         inputs=[
           m.opt.timestep,
           m.opt.disableflags,
