@@ -361,6 +361,7 @@ class TypesTest(parameterized.TestCase):
       "has_flex_elem_geom_contact",
       "has_flex_flex_contact",
       "has_flex_elasticity",
+      "tet_only_elasticity",
       "has_flex_2d_bending",
       "has_flex_rod_box",
       "has_flex_snh",

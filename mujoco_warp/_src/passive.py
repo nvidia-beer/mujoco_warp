@@ -2823,7 +2823,7 @@ def _flex_hessian_clear(
 
 
 @cache_kernel
-def _flex_hessian_elem(deterministic: bool = False):
+def _flex_hessian_elem(tet_only: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2873,9 +2873,9 @@ def _flex_hessian_elem(deterministic: bool = False):
       return
 
     local_elemid = elemid - flex_elemadr[f]
-    dim = flex_dim[f]
-    nvrt = dim + 1
-    nedge = 3 if dim == 2 else 6
+    dim = 3 if wp.static(tet_only) else flex_dim[f]
+    nvrt = 4 if wp.static(tet_only) else dim + 1
+    nedge = 6 if wp.static(tet_only) else (3 if dim == 2 else 6)
     elem_data_adr = flex_elemdataadr[f] + local_elemid * nvrt
     vbase = flex_vertadr[f]
     ebase = flex_edgeadr[f]
@@ -3044,7 +3044,7 @@ def flex_hessian(m: Model, d: Data):
   if m.nflexelem > 0:
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
-      _flex_hessian_elem(det_atomics),
+      _flex_hessian_elem(m.tet_only_elasticity, det_atomics),
       dim=(d.nworld, m.nflexelem),
       inputs=[
         m.flex_dim,
@@ -4254,7 +4254,7 @@ def flex_rod_mul(
 
 
 @cache_kernel
-def _flex_elasticity(deterministic: bool = False):
+def _flex_elasticity(tet_only: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -4317,9 +4317,9 @@ def _flex_elasticity(deterministic: bool = False):
     if dsbl_spring and kD == 0.0:
       return
 
-    dim = flex_dim[f]
-    nvert = dim + 1
-    nedge = 3 if dim == 2 else 6
+    dim = 3 if wp.static(tet_only) else flex_dim[f]
+    nvert = 4 if wp.static(tet_only) else dim + 1
+    nedge = 6 if wp.static(tet_only) else (3 if dim == 2 else 6)
 
     stiffness_adr = stiffness_adr_base + local_elemid * (FLEX_STIFFNESS_3D if dim == 3 else 21)
     snh = dim == 3 and flex_stiffness[stiffness_adr + 21] != 0.0
@@ -5558,7 +5558,7 @@ def passive(m: Model, d: Data):
   if has_flex_body_force and (not dsbl_spring or not dsbl_damper):
     if m.has_flex_elasticity:
       wp.launch(
-        _flex_elasticity(det_atomics),
+        _flex_elasticity(m.tet_only_elasticity, det_atomics),
         dim=(d.nworld, m.nflexelem),
         inputs=[
           m.opt.timestep,

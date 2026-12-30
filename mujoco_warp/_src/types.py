@@ -1897,6 +1897,7 @@ class Model:
     has_non_simple_flex: whether any flex has non-simple vertex bodies
     has_flex_edge_stiff_damp: whether any non-rigid flex has edge stiffness or damping at put_model
     has_flex_elasticity: whether any non-interpolated flex has element stiffness at put_model
+    tet_only_elasticity: whether direct element stiffness is present only on tetrahedra
     has_flex_2d_bending: whether any non-interpolated 2D flex has bending data at put_model
     has_flex_stiff: whether any flex contributes elastic stiffness
     has_tendon_stiffness: whether any tendon has positive stiffness
@@ -2596,6 +2597,7 @@ class Model:
   has_non_simple_flex: bool
   has_flex_edge_stiff_damp: bool
   has_flex_elasticity: bool
+  tet_only_elasticity: bool
   has_flex_2d_bending: bool
   has_flex_stiff: bool
   has_tendon_stiffness: bool

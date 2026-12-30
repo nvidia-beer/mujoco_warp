@@ -1369,9 +1369,14 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     m.has_flex_flex_contact = bool(np.any(np.triu(flex_flex_compat, k=1)))
   else:
     m.has_flex_flex_contact = False
-  m.has_flex_elasticity = any(
-    mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0 for f in range(mjm.nflex)
-  )
+  # Stiffness values may change after upload. Specialize only by the compiled element layout.
+  elastic_dims = {
+    mjm.flex_dim[f]
+    for f in range(mjm.nflex)
+    if mjm.flex_interp[f] == 0 and mjm.flex_stiffnessadr[f] >= 0 and mjm.flex_elemnum[f] > 0
+  }
+  m.has_flex_elasticity = bool(elastic_dims)
+  m.tet_only_elasticity = elastic_dims == {3}
   m.has_flex_2d_bending = any(
     not mjm.flex_rigid[f]
     and mjm.flex_interp[f] == 0
