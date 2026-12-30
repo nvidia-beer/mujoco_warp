@@ -1234,6 +1234,27 @@ class Callback:
   eff_preconditioner: Callable | None = None
 
 
+@dataclasses.dataclass(frozen=True)
+class FlexPrefix:
+  """Fixed spans before the editable XYZ trees, including the rod's sparse matrix entries."""
+
+  ntree: int
+  njnt: int
+  nq: int
+  nv: int
+  nM: int
+  nD: int
+  nflex: int = 0
+  nflexvert: int = 0
+  nflexelem: int = 0
+  nflexelemdata: int = 0
+  nflexelemedge: int = 0
+  nflexedge: int = 0
+  nJfe: int = 0
+  nefmK: int = 0
+  nefmdof: int = 0
+
+
 @dataclasses.dataclass
 class Model:
   """Model definition and parameters.
@@ -1704,6 +1725,7 @@ class Model:
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
     efm_constraint_nv: DOF prefix supporting constraints without an independent trailing flex
+    flex_rebuild_prefix: cached fixed spans for replacing a trailing XYZ solid after rods
     efm_general_csr: whether efm_K CSR uses general articulated Jacobian assembly
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
@@ -1729,7 +1751,7 @@ class Model:
     body_freeadr: body ids of free bodies                    (nbodyfree,)
     jnt_limited_slide_hinge_adr: limited/slide/hinge jntadr
     jnt_limited_ball_adr: limited/ball jntadr
-    body_isdofancestor: precomputed mask of which DOFs affect each body
+    body_isdofancestor: DOF influence mask; after remeshing only the fixed rod prefix is stored
     nxn_geom_pair: collision pair geom ids [-2, ngeom-1]
     nxn_geom_pair_filtered: valid collision pair geom ids
                             [-1, ngeom - 1]
@@ -2322,6 +2344,7 @@ class Model:
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
   efm_constraint_nv: int
+  flex_rebuild_prefix: FlexPrefix | None
   efm_general_csr: bool
   efm_max_chain: int
   flex_interp_assemblable: bool

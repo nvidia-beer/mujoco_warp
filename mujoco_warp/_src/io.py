@@ -339,6 +339,48 @@ def _constraint_prefix(mjm: mujoco.MjModel) -> int:
   return prefix
 
 
+def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix | None:
+  """Cache the host offsets that cannot be inferred from a new solid's edge count."""
+  nv = m.efm_constraint_nv
+  if not (m.has_1d_flex and 0 < nv < m.nv and m.has_flex_snh and m.nefmK):
+    return None
+  # _constraint_prefix proves independence, but not that the last flex is a
+  # homogeneous XYZ template or that the earlier trees have compact mass.
+  n = int(mjm.flex_vertnum[-1])
+  if (
+    np.any(mjm.flex_dim[:-1] != 1)
+    or not m.flex_simple[-1]
+    or not mjm.flex_centered[-1]
+    or mjm.flex_plasticadr[-1] >= 0
+    or np.any(mjm.jnt_plasticadr[-3 * n :] >= 0)
+    or mjm.flex_stiffnessadr[-1] != 0
+    or mjm.nflexstiffness != 24 * mjm.flex_elemnum[-1]
+    or mjm.nbody != mjm.ntree + 1
+    or mjm.nC != mjm.nv
+    or not np.isin(mjm.tree_dofnum, (1, 3, 6)).all()
+    or not np.array_equal(m.efm_dofid[-n:], np.arange(nv, m.nv, 3))
+  ):
+    return None
+  edge = int(mjm.flex_edgeadr[-1])
+  return types.FlexPrefix(
+    ntree=mjm.ntree - n,
+    njnt=mjm.njnt - 3 * n,
+    nq=mjm.nq - 3 * n,
+    nv=nv,
+    nM=int(mjm.dof_Madr[nv]),
+    nD=int(mjm.D_rowadr[nv]),
+    nflex=mjm.nflex - 1,
+    nflexvert=int(mjm.flex_vertadr[-1]),
+    nflexelem=int(mjm.flex_elemadr[-1]),
+    nflexelemdata=int(mjm.flex_elemdataadr[-1]),
+    nflexelemedge=int(mjm.flex_elemedgeadr[-1]),
+    nflexedge=edge,
+    nJfe=int(mjm.flexedge_J_rowadr[edge]),
+    nefmK=int(m.efm_K_rowadr[nv]),
+    nefmdof=m.nefmdof - n,
+  )
+
+
 def _eff_flex_contact_possible(mjm: mujoco.MjModel, f: int) -> bool:
   """Whether flex f uses penalty passive contact in the metric, see mj_effFlexContactPossible."""
   return bool(
@@ -766,6 +808,18 @@ def _lowest_common_ancestor(body_parentid: np.ndarray, body1: int, body2: int) -
   return int(body1)
 
 
+def _cg_block_dim(nv: int, block_dim: types.BlockDim) -> types.BlockDim:
+  """Size CG reductions for the current number of DOFs, including after a remesh."""
+  width = max(32, min(256, ((nv + 31) // 32) * 32))
+  return dataclasses.replace(
+    block_dim,
+    update_gradient_grad=width,
+    solve_search_update_cg=width,
+    solve_init_search_cg=width,
+    linesearch_iterative=256 if nv > 500 else types.BlockDim.linesearch_iterative,
+  )
+
+
 def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) -> types.Model:
   """Creates a model on device.
 
@@ -1090,14 +1144,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
     (mjm.flex_dim != 3) & (mjm.flex_interp == 0) & (mjm.flex_stiffnessadr >= 0)
   )
   m.max_flex_dim = int(np.max(mjm.flex_dim)) if mjm.nflex > 0 else 0
-  m.block_dim = types.BlockDim()
-  # Derive CG solver block_dim from nv: clamp(round_up_to_32(nv), 32, 256)
-  _nv_block = max(32, min(256, ((mjm.nv + 31) // 32) * 32))
-  m.block_dim.update_gradient_grad = _nv_block
-  m.block_dim.solve_search_update_cg = _nv_block
-  m.block_dim.solve_init_search_cg = _nv_block
-  if mjm.nv > 500:
-    m.block_dim.linesearch_iterative = 256
+  m.block_dim = _cg_block_dim(m.nv, types.BlockDim())
   m.is_sparse = is_sparse(mjm)
   m.has_fluid = bool(mjm.opt.wind.any() or mjm.opt.density > 0 or mjm.opt.viscosity > 0)
   m.nflexintcell = _get_nflexintcell(mjm)
@@ -1142,6 +1189,7 @@ def put_model(mjm: mujoco.MjModel, batch_sizes: dict[str, int] | None = None) ->
   m.efm_dofid = (
     efm_d.efm_dofid if (efm_d and not m.efm0_active and efm_d.efm_dofid is not None) else np.zeros(0, dtype=np.int32)
   )
+  m.flex_rebuild_prefix = _flex_rebuild_prefix(mjm, m)
   chol_info = _get_efm_chol_info(mjm, efm_d if not m.efm0_active else None)
   m.efm_chol_active = bool(chol_info["active"])
   m.nefmL = int(chol_info["nefmL"])
