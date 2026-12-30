@@ -276,6 +276,54 @@ def _assert_efc_eq(mjm, m, d, mjd, nefc, name, nv, nworld, tol=_TOLERANCE):
 class FlexKinematicsTest(parameterized.TestCase):
   """Tests for flex kinematics parity with MuJoCo."""
 
+  @parameterized.parameters(1, 2)
+  def test_reversed_slide_edge(self, nworld):
+    """Check sparse signs and projections for two independent, rotated XYZ bodies."""
+    mjm, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option jacobian="sparse"/>
+        <worldbody>
+          <body name="a" quat=".8 .6 0 0">
+            <inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
+          </body>
+          <body name="b" pos=".2 .1 .3" quat=".8 0 .6 0">
+            <inertial pos="0 0 0" mass="1" diaginertia=".1 .1 .1"/>
+            <joint type="slide" axis="1 0 0"/><joint type="slide" axis="0 1 0"/><joint type="slide" axis="0 0 1"/>
+          </body>
+        </worldbody>
+        <deformable>
+          <flex name="edge" dim="1" body="b a" element="0 1">
+            <edge damping=".1"/>
+          </flex>
+        </deformable>
+      </mujoco>
+      """,
+      nworld=nworld,
+    )
+    self.assertTrue(m.flex_simple.numpy()[0])
+    self.assertEqual(mjm.flexedge_J_rownnz[0], 6)
+    rng = np.random.default_rng(18)
+    pos = rng.normal(0, 0.01, d.qpos.shape).astype(np.float32)
+    vel = rng.normal(0, 0.1, d.qvel.shape).astype(np.float32)
+    d.qpos.assign(pos)
+    d.qvel.assign(vel)
+    d.flexedge_velocity.fill_(wp.inf)
+    d.flexedge_J.fill_(wp.inf)
+    mjw.kinematics(m, d)
+    mjw.com_pos(m, d)
+    mjw.flex(m, d)
+    for w in range(nworld):
+      ref = mujoco.MjData(mjm)
+      ref.qpos[:] = pos[w]
+      ref.qvel[:] = vel[w]
+      mujoco.mj_forward(mjm, ref)
+      np.testing.assert_allclose(d.flexedge_J.numpy()[w], ref.flexedge_J.ravel(), atol=1e-5)
+      np.testing.assert_allclose(d.flexedge_velocity.numpy()[w], ref.flexedge_velocity, atol=1e-5)
+    if nworld == 2:
+      self.assertFalse(np.allclose(*d.flexedge_velocity.numpy()))
+
   @parameterized.product(
     xml_and_atol=[
       # dim=1 rope

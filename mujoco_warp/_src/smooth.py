@@ -614,6 +614,7 @@ def _flex_edges(
   flexedge_J_colind: wp.array[int],
   body_isdofancestor: wp.array2d[int],
   flex_edgeflexid: wp.array[int],
+  flex_simple: wp.array[bool],
   # Data in:
   qvel_in: wp.array2d[float],
   subtree_com_in: wp.array2d[wp.vec3],
@@ -651,6 +652,18 @@ def _flex_edges(
 
   rowadr = flexedge_J_rowadr[edgeid]
   top_level = body_parentid[b1] == 0 and body_parentid[b2] == 0
+  if top_level and rownnz == 6 and flex_simple[f] and b1 != b2:
+    # Two independent XYZ sliders have no angular terms. Use their actual world
+    # axes so rotations and reversed edge order retain the same Jacobian.
+    speed = float(0.0)
+    for k in range(6):
+      dof = flexedge_J_colind[rowadr + k]
+      proj = wp.dot(wp.spatial_bottom(cdof_in[worldid, dof]), edge)
+      value = -proj if dof_bodyid[dof] == b1 else proj
+      flexedge_J_out[worldid, rowadr + k] = value
+      speed += value * qvel_in[worldid, dof]
+    flexedge_velocity_out[worldid, edgeid] = speed
+    return
   root1 = body_rootid[b1]
   root2 = body_rootid[b2]
   com1 = subtree_com_in[worldid, root1]
@@ -1021,6 +1034,7 @@ def flex(m: Model, d: Data):
       m.flexedge_J_colind,
       m.body_isdofancestor,
       m.flex_edgeflexid,
+      m.flex_simple,
       d.qvel,
       d.subtree_com,
       d.cdof,
