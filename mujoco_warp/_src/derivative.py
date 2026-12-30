@@ -2645,39 +2645,29 @@ def _eff_twist_solve(has_tw_diag: bool):
     if e1 < e0:
       e1 = nedge - 1
 
+    # Stream LDL^T and forward substitution together. Only (D^-1 y, L)
+    # is needed in the reverse pass; keep the recurrence in registers.
+    pivot = float(0.0)
+    lower = float(0.0)
+    y = float(0.0)
     for e in range(e0, e1 + 1):
       dof = jnt_dofadr[flex_rodedge_jnt[eadr + e]]
-      res_out[worldid, dof] = rhs_in[worldid, dof]
       d_extra = tw_diag_in[worldid, dof] if wp.static(has_tw_diag) else 0.0
       diag_e = wp.max(MJ_MINVAL, qH_in[worldid, M_rowadr[dof]] + d_extra)
-      off_e = float(0.0)
+      pivot = wp.max(MJ_MINVAL, diag_e - lower * lower * pivot)
+      y = rhs_in[worldid, dof] - lower * y
+      lower = 0.0
       if e < e1:
         kt = flex_bending[b_adr + 1 + ROD_HINGE_SIZE * e + 8]
         if kt > 0.0:
-          off_e = -scale_f * 2.0 * kt
-      flex_rodedge_tridiag_out[worldid, eadr + e] = wp.vec2(diag_e, off_e)
+          lower = (-scale_f * 2.0 * kt) / pivot
+      flex_rodedge_tridiag_out[worldid, eadr + e] = wp.vec2(y / pivot, lower)
 
-    for e in range(e0, e1):
+    x = float(0.0)
+    for e in range(e1, e0 - 1, -1):
       td = flex_rodedge_tridiag_out[worldid, eadr + e]
-      diag_k = td[0]
-      lk = td[1] / diag_k
-      flex_rodedge_tridiag_out[worldid, eadr + e] = wp.vec2(diag_k, lk)
-      td_next = flex_rodedge_tridiag_out[worldid, eadr + e + 1]
-      diag_next = wp.max(MJ_MINVAL, td_next[0] - lk * lk * diag_k)
-      flex_rodedge_tridiag_out[worldid, eadr + e + 1] = wp.vec2(diag_next, td_next[1])
-      dof_k = jnt_dofadr[flex_rodedge_jnt[eadr + e]]
-      dof_next = jnt_dofadr[flex_rodedge_jnt[eadr + e + 1]]
-      res_out[worldid, dof_next] = res_out[worldid, dof_next] - lk * res_out[worldid, dof_k]
-
-    dof_last = jnt_dofadr[flex_rodedge_jnt[eadr + e1]]
-    res_out[worldid, dof_last] = res_out[worldid, dof_last] / flex_rodedge_tridiag_out[worldid, eadr + e1][0]
-    e_back = int(e1 - 1)
-    while e_back >= e0:
-      td = flex_rodedge_tridiag_out[worldid, eadr + e_back]
-      dof_b = jnt_dofadr[flex_rodedge_jnt[eadr + e_back]]
-      dof_b1 = jnt_dofadr[flex_rodedge_jnt[eadr + e_back + 1]]
-      res_out[worldid, dof_b] = res_out[worldid, dof_b] / td[0] - td[1] * res_out[worldid, dof_b1]
-      e_back -= 1
+      x = td[0] - td[1] * x
+      res_out[worldid, jnt_dofadr[flex_rodedge_jnt[eadr + e]]] = x
 
   return kernel
 
