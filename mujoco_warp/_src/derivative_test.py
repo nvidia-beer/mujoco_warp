@@ -5853,6 +5853,86 @@ class DerivativeTest(parameterized.TestCase):
     self.assertEqual(m_b.efm_tree_row_off, 8 * (36 * 35 // 2))
     self.assertLess(m_b.efm_tree_row_off, m_b.nefm_tree_val - m_b.nefm_tree_blk)
 
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
+  def test_packed_product_irregular_rows(self):
+    """Keep nonconsecutive columns, incomplete triples and entries beyond the packed width."""
+    rng = np.random.default_rng(7)
+    rows = [[0, 1, 2, 3, 6, 7, 8], [], [3, 5], list(range(9)), [0, 1, 2, 8], [6], [1, 4, 7], [], [0, 1, 2]]
+    n = len(rows)
+    nnz = np.array([len(row) for row in rows], dtype=np.int32)
+    adr = np.cumsum(nnz) - nnz
+    col = np.concatenate(rows).astype(np.int32)
+    values = rng.normal(size=(2, len(col))).astype(np.float32)
+    p = rng.normal(size=(2, n)).astype(np.float32)
+    expected = p.copy()
+    for i, row in enumerate(rows):
+      expected[:, i] += (p[:, row] * values[:, adr[i] : adr[i] + len(row)]).sum(axis=1)
+    csr = [wp.array(a, dtype=int) for a in (nnz, adr, col)]
+    val = wp.array(values)
+    packed = wp.empty((2, 2, n), dtype=wp.vec4)
+    wp.launch(derivative._pack_csr_triples, dim=(2, n, 8), inputs=[*csr, val], outputs=[packed])
+    ap = wp.full((2, n), wp.inf, dtype=float)
+    dot = wp.full((2, 1), wp.inf, dtype=float)
+    wp.launch_tiled(
+      derivative._pcg_product_blocks,
+      dim=(2, 1),
+      inputs=[*csr, wp.ones_like(ap), wp.zeros_like(ap), val, packed, wp.array(p), wp.zeros(2, dtype=bool)],
+      outputs=[ap, dot],
+      block_dim=256,
+    )
+    np.testing.assert_allclose(ap.numpy(), expected, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(dot.numpy()[:, 0], (p * expected).sum(axis=1), atol=1e-5, rtol=1e-6)
+
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
+  def test_parallel_pcg_residual(self, nworld):
+    """Check the packed product against the ordinary CSR operator, including graph replay."""
+    _, _, m, d = test_data.fixture(
+      xml="""
+      <mujoco>
+        <option integrator="discrete" solver="CG" timestep=".001" gravity="0 0 0" tolerance=".0001" iterations="64"/>
+        <worldbody>
+          <flexcomp name="block" type="grid" count="11 12 11" dim="3" mass="10" spacing=".05 .05 .05" radius=".002">
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+            <elasticity young="5000" poisson=".3" damping=".001"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+      """,
+      nworld=nworld,
+      nconmax=0,
+      njmax=0,
+    )
+    m.opt.graph_conditional = True
+    mjw.fwd_position(m, d)
+    mjw.fwd_velocity(m, d)
+    self.assertEqual(d.qHLD.shape[1], 0)
+    self.assertEqual(m.nC, m.nv)
+    self.assertGreaterEqual(m.nefmK, 12 * m.nv)
+    loads = np.zeros((nworld, m.nv), dtype=np.float32)
+    loads[0, ::13] = 0.01
+    if nworld == 2:
+      loads[1, 1::3] = 0.02
+    rhs = wp.array(loads, dtype=float)
+    out = wp.empty_like(d.qacc_smooth)
+    product = wp.empty_like(out)
+    derivative.eff_solve(m, d, out, qfrc=rhs)
+    with wp.ScopedCapture() as capture:
+      derivative.eff_solve(m, d, out, qfrc=rhs)
+    for replay in range(2):
+      if replay:
+        loads[0] = 0
+        rhs.assign(loads)
+      out.fill_(wp.inf)
+      d.overflow.zero_()
+      wp.capture_launch(capture.graph)
+      derivative.eff_mul_m(m, d, product, out)
+      np.testing.assert_array_equal(d.overflow.numpy(), 0)
+      error = np.linalg.norm(product.numpy() - loads, axis=1)
+      self.assertTrue(np.all(error <= 1.1e-4 * np.linalg.norm(loads, axis=1) + 1e-8), error)
+      if replay:
+        np.testing.assert_array_equal(out.numpy()[0], 0)
+
   @parameterized.product(has_actuator=(False, True), use_skip=(False, True))
   def test_eff_pcg_fused_tiled_parity(self, has_actuator, use_skip):
     """Fused per-world PCG kernel matches MuJoCo C with optional actuators and per-world skip."""
