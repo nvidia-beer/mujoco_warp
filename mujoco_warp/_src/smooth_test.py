@@ -703,12 +703,12 @@ class SmoothTest(parameterized.TestCase):
     mjw.solve_m(m, d, d.qacc_smooth, d.qfrc_smooth)
     _assert_eq(d.qacc_smooth.numpy()[0], qacc_smooth[0], "qacc_smooth")
 
-  @parameterized.parameters(1, 2)
-  def test_world_sums_many_trees(self, nworld):
-    """Tests ordered world sums across chunk boundaries and nontrivial mass-matrix rows."""
+  @parameterized.product(nworld=(1, 2), count=(519, 1031))
+  def test_world_sums_many_trees(self, nworld, count):
+    """Tests ordered and parallel world sums with nontrivial mass-matrix rows."""
     bodies = "".join(
       f'<body pos="{i % 23 * 0.1} {i // 23 * 0.1} 0"><joint type="slide"/><geom size=".0{1 + i % 9}"/></body>'
-      for i in range(519)
+      for i in range(count)
     )
     chain = (
       '<body pos="0 0 5"><joint/><geom size=".1"/>'

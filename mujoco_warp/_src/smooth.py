@@ -58,10 +58,14 @@ from mujoco_warp._src.warp_util import event_scope
 wp.set_module_options({"enable_backward": False})
 
 
-# Long per-world sums (e.g. over the tree roots of flex vertex bodies) are loaded into shared memory
-# in chunks and added in the original order; short ones keep one thread per world.
+# Keep the ordered chunk sum for deterministic runs. With many roots and few
+# worlds, spread the sum across lanes instead of serializing it on lane zero.
 WORLD_SUM_CHUNK = 512
 WORLD_SUM_BLOCK = 128
+
+
+def parallel_world_sum(m: Model, values: wp.array, count: int) -> bool:
+  return count >= 1024 and values.shape[0] <= 8 and values.device.is_cuda and not m.opt.deterministic
 
 
 @wp.func
@@ -1224,6 +1228,7 @@ def _subtree_com_world_tiled(
   subtree_com_in: wp.array2d[wp.vec3],
   # In:
   rootid_in: wp.array[int],
+  parallel: bool,
   # Data out:
   subtree_com_out: wp.array2d[wp.vec3],
 ):
@@ -1240,6 +1245,14 @@ def _subtree_com_world_tiled(
   if lane == 0:
     com = xipos_in[worldid, 0] * body_mass[worldid % body_mass.shape[0], 0]
   nroot = rootid_in.shape[0]
+  if parallel:
+    for i in range(lane, nroot, wp.block_dim()):
+      root = rootid_in[i]
+      com += subtree_com_in[worldid, root] * body_subtreemass[subtreemass_id, root]
+    total = wp.tile_reduce(wp.add, wp.tile(com, preserve_type=True))[0]
+    if lane == 0:
+      subtree_com_out[worldid, 0] = total / mass
+    return
   for start in range(0, nroot, WORLD_SUM_CHUNK):
     rootid = wp.tile_load(rootid_in, shape=(WORLD_SUM_CHUNK,), offset=(start,), storage="shared")
     root_com = wp.tile_load_indexed(subtree_com_in[worldid], rootid, shape=(WORLD_SUM_CHUNK,), storage="shared")
@@ -1337,6 +1350,25 @@ def _cdof(enable_sleep: bool = False):
   return kernel
 
 
+def _launch_world_com(m: Model, d: Data):
+  if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+    parallel = parallel_world_sum(m, d.subtree_com, m.body_tree[1].shape[0])
+    wp.launch_tiled(
+      _subtree_com_world_tiled,
+      dim=d.nworld,
+      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1], parallel],
+      outputs=[d.subtree_com],
+      block_dim=512 if parallel else WORLD_SUM_BLOCK,
+    )
+  else:
+    wp.launch(
+      _subtree_com_world,
+      dim=d.nworld,
+      inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
+      outputs=[d.subtree_com],
+    )
+
+
 @event_scope
 def com_pos(m: Model, d: Data):
   """Computes subtree center of mass positions.
@@ -1352,21 +1384,7 @@ def com_pos(m: Model, d: Data):
     inputs=[m.body_subtree_treeid, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.tree_awake],
     outputs=[d.subtree_com],
   )
-  if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
-    wp.launch_tiled(
-      _subtree_com_world_tiled,
-      dim=d.nworld,
-      inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
-      outputs=[d.subtree_com],
-      block_dim=WORLD_SUM_BLOCK,
-    )
-  else:
-    wp.launch(
-      _subtree_com_world,
-      dim=d.nworld,
-      inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
-      outputs=[d.subtree_com],
-    )
+  _launch_world_com(m, d)
   wp.launch(
     _cinert(enable_sleep),
     dim=(d.nworld, m.nbody),
@@ -1928,21 +1946,7 @@ def com_pos_crb(m: Model, d: Data):
       outputs=[d.subtree_com, d.cdof, d.cinert, d.crb, d.M],
       block_dim=lanes * nblockitem,
     )
-    if m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
-      wp.launch_tiled(
-        _subtree_com_world_tiled,
-        dim=d.nworld,
-        inputs=[m.body_mass, m.body_subtreemass, d.xipos, d.subtree_com, m.body_tree[1]],
-        outputs=[d.subtree_com],
-        block_dim=WORLD_SUM_BLOCK,
-      )
-    else:
-      wp.launch(
-        _subtree_com_world,
-        dim=d.nworld,
-        inputs=[m.nbody, m.body_mass, m.body_subtreemass, m.body_subtreenum, d.xipos, d.subtree_com],
-        outputs=[d.subtree_com],
-      )
+    _launch_world_com(m, d)
   else:
     com_pos(m, d)
     crb(m, d)
@@ -2517,12 +2521,20 @@ def _cfrc_world_tiled(
   cfrc_int_in: wp.array2d[wp.spatial_vector],
   # In:
   rootid_in: wp.array[int],
+  parallel: bool,
   # Data out:
   cfrc_int_out: wp.array2d[wp.spatial_vector],
 ):
   worldid, lane = wp.tid()
   frc = wp.spatial_vector()
   nroot = rootid_in.shape[0]
+  if parallel:
+    for i in range(lane, nroot, wp.block_dim()):
+      frc += cfrc_int_in[worldid, rootid_in[i]]
+    total = wp.tile_reduce(wp.add, wp.tile(frc, preserve_type=True))[0]
+    if lane == 0:
+      cfrc_int_out[worldid, 0] = total
+    return
   for start in range(0, nroot, WORLD_SUM_CHUNK):
     rootid = wp.tile_load(rootid_in, shape=(WORLD_SUM_CHUNK,), offset=(start,), storage="shared")
     root_frc = wp.tile_load_indexed(cfrc_int_in[worldid], rootid, shape=(WORLD_SUM_CHUNK,), storage="shared")
@@ -2549,8 +2561,13 @@ def _rne_cfrc(m: Model, d: Data, flg_cfrc_ext: bool = False, cfrc_body: Optional
     outputs=[d.cfrc_int],
   )
   if m.nbody > 1 and m.body_tree[1].shape[0] > WORLD_SUM_BLOCK:
+    parallel = parallel_world_sum(m, d.cfrc_int, m.body_tree[1].shape[0])
     wp.launch_tiled(
-      _cfrc_world_tiled, dim=d.nworld, inputs=[d.cfrc_int, m.body_tree[1]], outputs=[d.cfrc_int], block_dim=WORLD_SUM_BLOCK
+      _cfrc_world_tiled,
+      dim=d.nworld,
+      inputs=[d.cfrc_int, m.body_tree[1], parallel],
+      outputs=[d.cfrc_int],
+      block_dim=512 if parallel else WORLD_SUM_BLOCK,
     )
   else:
     wp.launch(_cfrc_world, dim=d.nworld, inputs=[m.nbody, m.body_subtreenum, d.cfrc_int], outputs=[d.cfrc_int])

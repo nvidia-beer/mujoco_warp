@@ -323,11 +323,20 @@ def _inertia_scale_tiled(
   M_rowadr: wp.array[int],
   # Data in:
   M_in: wp.array2d[float],
+  # In:
+  parallel: bool,
   # Out:
   inertia_scale_out: wp.array[float],
 ):
   worldid, lane = wp.tid()
   trace = float(0.0)
+  if parallel:
+    for i in range(lane, nv, wp.block_dim()):
+      trace += M_in[worldid, M_rowadr[i] + M_rownnz[i] - 1]
+    total = wp.tile_sum(wp.tile(trace))[0]
+    if lane == 0:
+      inertia_scale_out[worldid] = 1.0 / wp.max(types.MJ_MINVAL, total)
+    return
   for start in range(0, nv, smooth.WORLD_SUM_CHUNK):
     rowadr = wp.tile_load(M_rowadr, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
     rownnz = wp.tile_load(M_rownnz, shape=(smooth.WORLD_SUM_CHUNK,), offset=(start,))
@@ -346,12 +355,13 @@ def launch_inertia_scale(
 ):
   """tree_awake: the trace of the awake DOFs only (a solve that holds the sleeping ones)."""
   if tree_awake is None and m.nv > smooth.WORLD_SUM_BLOCK:
+    parallel = smooth.parallel_world_sum(m, M, m.nv)
     wp.launch_tiled(
       _inertia_scale_tiled,
       dim=M.shape[0],
-      inputs=[m.nv, m.M_rownnz, m.M_rowadr, M],
+      inputs=[m.nv, m.M_rownnz, m.M_rowadr, M, parallel],
       outputs=[inertia_scale],
-      block_dim=smooth.WORLD_SUM_BLOCK,
+      block_dim=1024 if parallel else smooth.WORLD_SUM_BLOCK,
     )
   else:
     wp.launch(
