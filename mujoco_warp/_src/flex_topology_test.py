@@ -80,8 +80,8 @@ class FlexTopologyTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, case):
       mjwarp.rebuild_flex(m, d, **mesh)
 
-  @parameterized.product(nworld=[1, 2], multiple=[False, True], nfree=[0, 2])
-  def test_rebuild_xyz_flex(self, nworld, multiple, nfree):
+  @parameterized.product(nworld=[1, 2], multiple=[False, True], nfree=[0, 2], undamped_first=[False, True])
+  def test_rebuild_xyz_flex(self, nworld, multiple, nfree, undamped_first):
     if not wp.get_device().is_cuda:
       self.skipTest("Device remeshing needs CUDA.")
 
@@ -98,7 +98,7 @@ class FlexTopologyTest(parameterized.TestCase):
         f"""
         <flexcomp name="solid{i}" type="grid" dim="3" count="{nx} 4 4" pos="{i} 0 0"
                   spacing=".1 .1 .1" radius=".005">
-          <elasticity young="{1000 * (i + 1)}" poisson=".3" damping=".001"/>
+          <elasticity young="{1000 * (i + 1)}" poisson=".3" damping="{0 if undamped_first and i == 0 else 0.001}"/>
           <contact selfcollide="none" contype="0" conaffinity="0"/>
         </flexcomp>
         """
@@ -184,6 +184,10 @@ class FlexTopologyTest(parameterized.TestCase):
       "flex_elemadr",
       "flex_edgeadr",
       "flex_edgenum",
+      "flex_efcnnz",
+      "flexedge_efcnnzadr",
+      "flexedge_J_rowadr",
+      "flexedge_J_rownnz",
       "efm_K_rownnz",
       "efm_K_rowadr",
       "efm_K_colind",
@@ -195,7 +199,8 @@ class FlexTopologyTest(parameterized.TestCase):
     # The GPU orders edges lexicographically rather than by first use.
     np.testing.assert_allclose(edited.flexedge_invweight0.numpy(), model.flexedge_invweight0)
     starts = 6 * nfree + 3 * (edited.flex_edge.numpy() + model.flex_vertadr[edited.flex_edgeflexid.numpy(), None])
-    np.testing.assert_array_equal(edited.flexedge_J_colind.numpy(), (starts[:, :, None] + np.arange(3)).ravel())
+    cols = (starts[model.flexedge_J_rownnz > 0, :, None] + np.arange(3)).ravel()
+    np.testing.assert_array_equal(edited.flexedge_J_colind.numpy(), np.pad(cols, (0, model.nJfe - cols.size)))
     for field in ("body_awake", "body_awake_ind", "dof_awake_ind"):
       np.testing.assert_array_equal(getattr(data, field).numpy(), getattr(d, field).numpy())
     self.assertTrue(data.qpos._is_batched)

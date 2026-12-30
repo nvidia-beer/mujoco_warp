@@ -68,6 +68,7 @@ def _edge_ranges(
   # Model:
   flex_elemnum: wp.array[int],
   flex_elemedgeadr: wp.array[int],
+  flex_efcnnz: wp.array[int],
   # In:
   first_flex: int,
   first_slot: int,
@@ -87,7 +88,9 @@ def _edge_ranges(
   edgeadr_out[f] = first_edge + start
   edgenum_out[f] = count
   efcnum_out[f] = count
-  efcnnz_out[f] = 6 * count
+  # Direct XYZ solids have either six entries on every edge or no active
+  # Jacobian rows. Keep the compiler's choice, independent of allocation size.
+  efcnnz_out[f] = 6 * count if flex_efcnnz[f] else 0
 
 
 @wp.kernel(enable_backward=False)
@@ -96,11 +99,14 @@ def _edges(
   flex_vertadr: wp.array[int],
   flex_edgeadr: wp.array[int],
   flex_elemflexid: wp.array[int],
+  flex_efcnnz: wp.array[int],
   # In:
+  first_flex: int,
   first_dof: int,
   first_vert: int,
   first_edge: int,
   first_nnz: int,
+  offsets_in: wp.array[int],
   keys_in: wp.array[wp.int64],
   order_in: wp.array[int],
   index_in: wp.array[int],
@@ -111,6 +117,7 @@ def _edges(
   elemedge_out: wp.array[int],
   length_out: wp.array[float],
   invweight_out: wp.array[float],
+  rownnz_out: wp.array[int],
   rowadr_out: wp.array[int],
   colind_out: wp.array[int],
   ordinal_out: wp.array[int],
@@ -135,12 +142,16 @@ def _edges(
   length_out[e] = length_in[slot]
   da, db = first_dof + 3 * a, first_dof + 3 * b
   invweight_out[e] = 0.5 * (invmass_in[0, da] + invmass_in[0, db])
-  rowadr_out[e] = first_nnz + 6 * e
+  width = 6 if flex_efcnnz[f] else 0
+  offset = offsets_in[f - first_flex] + width * local
+  rownnz_out[e] = width
+  rowadr_out[e] = first_nnz + offset
   ordinal_out[e] = local
-  nnzadr_out[e] = 6 * local
-  for k in range(3):
-    colind_out[6 * e + k] = da + k
-    colind_out[6 * e + 3 + k] = db + k
+  nnzadr_out[e] = width * local
+  if width:
+    for k in range(3):
+      colind_out[offset + k] = da + k
+      colind_out[offset + 3 + k] = db + k
   blocks_out[2 * e] = key
   blocks_out[2 * e + 1] = (wp.int64(b) << wp.int64(32)) | wp.int64(a)
 
@@ -223,14 +234,17 @@ def _connectivity(m, lengths, p):
   if ne <= 0:
     raise ValueError("Each tetrahedron must reference four distinct vertices in the active range.")
   m.nflexedge, m.nJfe = p.nflexedge + ne, p.nJfe + 6 * ne
+  old_nnz = m.flex_efcnnz
   for name in ("flex_edgeadr", "flex_edgenum", "flex_efcnum", "flex_efcnnz"):
     setattr(m, name, _resize(getattr(m, name), m.nflex, p.nflex))
   wp.launch(
     _edge_ranges,
     m.nflex - p.nflex,
-    [m.flex_elemnum, m.flex_elemedgeadr, p.nflex, p.nflexelemedge, p.nflexedge, index],
+    [m.flex_elemnum, m.flex_elemedgeadr, old_nnz, p.nflex, p.nflexelemedge, p.nflexedge, index],
     [m.flex_edgeadr, m.flex_edgenum, m.flex_efcnum, m.flex_efcnnz],
   )
+  offsets = wp.empty(m.nflex - p.nflex, dtype=int)
+  wp.utils.array_scan(m.flex_efcnnz[p.nflex :], offsets, inclusive=False)
   e = p.nflexedge
   for name in (
     "flex_edge",
@@ -247,7 +261,7 @@ def _connectivity(m, lengths, p):
     setattr(m, name, _resize(getattr(m, name), m.nflexedge, e))
   m.flex_elemedge = _resize(m.flex_elemedge, m.nflexelemedge, p.nflexelemedge)
   m.flexedge_J_colind = _resize(m.flexedge_J_colind, m.nJfe, p.nJfe)
-  m.flexedge_J_rownnz[e:].fill_(6)
+  m.flexedge_J_colind[p.nJfe :].zero_()
   m.flexedge_rigid[e:].zero_()
   m.flex_edgeflap[e:].fill_(wp.vec2i(-1, -1))
   nvert = m.nflexvert - p.nflexvert
@@ -256,12 +270,29 @@ def _connectivity(m, lengths, p):
   wp.launch(
     _edges,
     n,
-    [m.flex_vertadr, m.flex_edgeadr, elemflexid, p.nv, p.nflexvert, e, p.nJfe, keys, order, index, lengths, m.dof_invweight0],
+    [
+      m.flex_vertadr,
+      m.flex_edgeadr,
+      elemflexid,
+      m.flex_efcnnz,
+      p.nflex,
+      p.nv,
+      p.nflexvert,
+      e,
+      p.nJfe,
+      offsets,
+      keys,
+      order,
+      index,
+      lengths,
+      m.dof_invweight0,
+    ],
     [
       m.flex_edge[e:],
       m.flex_elemedge[p.nflexelemedge :],
       m.flexedge_length0[e:],
       m.flexedge_invweight0[e:],
+      m.flexedge_J_rownnz[e:],
       m.flexedge_J_rowadr[e:],
       m.flexedge_J_colind[p.nJfe :],
       m.flexedge_efcadr[e:],
