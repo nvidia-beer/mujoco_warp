@@ -1238,12 +1238,12 @@ class Callback:
 class FlexPrefix:
   """Fixed spans before the editable XYZ trees, including the rod's sparse matrix entries."""
 
-  ntree: int
-  njnt: int
-  nq: int
-  nv: int
-  nM: int
-  nD: int
+  ntree: int = 0
+  njnt: int = 0
+  nq: int = 0
+  nv: int = 0
+  nM: int = 0
+  nD: int = 0
   nflex: int = 0
   nflexvert: int = 0
   nflexelem: int = 0
@@ -1725,7 +1725,7 @@ class Model:
     efm_all_covered_or_twist: whether all DOFs are covered by efm_L or 1D rod twist
     efm_prec_exact: whether eff_prec is exact for the effective metric
     efm_constraint_nv: DOF prefix supporting constraints without an independent trailing flex
-    flex_rebuild_prefix: cached fixed spans for replacing a trailing XYZ solid after rods
+    flex_rebuild_prefix: fixed spans before a replaceable XYZ solid; zero if uncertified
     efm_general_csr: whether efm_K CSR uses general articulated Jacobian assembly
     efm_max_chain: maximum kinematic chain length in general efm_K CSR
     flex_interp_assemblable: whether interpolated flex stiffness can be assembled into efm_K
@@ -2344,7 +2344,7 @@ class Model:
   efm_all_covered_or_twist: bool
   efm_prec_exact: bool
   efm_constraint_nv: int
-  flex_rebuild_prefix: FlexPrefix | None
+  flex_rebuild_prefix: FlexPrefix
   efm_general_csr: bool
   efm_max_chain: int
   flex_interp_assemblable: bool

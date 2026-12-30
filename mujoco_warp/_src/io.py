@@ -339,11 +339,11 @@ def _constraint_prefix(mjm: mujoco.MjModel) -> int:
   return prefix
 
 
-def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix | None:
+def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefix:
   """Cache the host offsets that cannot be inferred from a new solid's edge count."""
   nv = m.efm_constraint_nv
   if not (m.has_1d_flex and 0 < nv < m.nv and m.has_flex_snh and m.nefmK):
-    return None
+    return types.FlexPrefix()
   # _constraint_prefix proves independence, but not that the last flex is a
   # homogeneous XYZ template or that the earlier trees have compact mass.
   n = int(mjm.flex_vertnum[-1])
@@ -360,7 +360,7 @@ def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefi
     or not np.isin(mjm.tree_dofnum, (1, 3, 6)).all()
     or not np.array_equal(m.efm_dofid[-n:], np.arange(nv, m.nv, 3))
   ):
-    return None
+    return types.FlexPrefix()
   edge = int(mjm.flex_edgeadr[-1])
   return types.FlexPrefix(
     ntree=mjm.ntree - n,

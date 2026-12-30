@@ -2680,7 +2680,7 @@ def _flex_hessian_clear(
 
 
 @cache_kernel
-def _flex_hessian_elem(deterministic: bool = False, tet_only: bool = False):
+def _flex_hessian_elem(tet_only: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -2902,7 +2902,7 @@ def flex_hessian(m: Model, d: Data):
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     wp.launch(
       # _flex_hessian_active excludes rods before indexing tetrahedra.
-      _flex_hessian_elem(det_atomics, m.has_3d_flex and not m.has_2d_flex),
+      _flex_hessian_elem(m.has_3d_flex and not m.has_2d_flex, det_atomics),
       dim=(d.nworld, m.nflexelem),
       inputs=[
         m.flex_dim,
@@ -3631,7 +3631,7 @@ def flex_rod_mul(
 
 
 @cache_kernel
-def _flex_elasticity(deterministic: bool = False, tet_only: bool = False):
+def _flex_elasticity(tet_only: bool = False, deterministic: bool = False):
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -5739,7 +5739,7 @@ def passive(m: Model, d: Data, *, flex_prepared: bool = False):
 
   if not dsbl_spring or not dsbl_damper:
     wp.launch(
-      _flex_elasticity(det_atomics, m.tet_only_elasticity),
+      _flex_elasticity(m.tet_only_elasticity, det_atomics),
       dim=(d.nworld, m.nflexelem),
       inputs=[
         m.opt.timestep,

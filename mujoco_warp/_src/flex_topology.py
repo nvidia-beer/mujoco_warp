@@ -654,7 +654,7 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
   nfree = m.body_freeadr.size
   mixed = m.has_1d_flex and 0 < m.efm_constraint_nv < m.nv
   if mixed:
-    p = m.flex_rebuild_prefix
+    p = m.flex_rebuild_prefix if m.flex_rebuild_prefix.nv == m.efm_constraint_nv else None
   elif (
     not m.has_1d_flex
     and not (m.neq or d.njmax)
