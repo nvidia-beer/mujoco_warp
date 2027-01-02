@@ -5243,6 +5243,182 @@ def _pcg_beta_and_p_update_tiled(
     efm_p_out[worldid, dofid] = efm_z_in[worldid, dofid] + beta * efm_p_out[worldid, dofid]
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _pack_csr_triples(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # Data in:
+  efm_K_val_in: wp.array2d[float],
+  # Out:
+  packed_out: wp.array3d[wp.vec4],
+  limit_out: wp.array[int],
+):
+  """Transpose consecutive column triples for coalesced reads across adjacent rows."""
+  w, row, lane = wp.tid()
+  start = efm_K_rowadr[row]
+  for j in range(lane, wp.min(efm_K_rownnz[row] // 3, packed_out.shape[1]), 8):
+    k = start + 3 * j
+    c = efm_K_colind[k]
+    if efm_K_colind[k + 1] != c + 1 or efm_K_colind[k + 2] != c + 2:
+      # The column pattern is shared by every world. Emit the first gap once per solve.
+      if w == 0:
+        wp.atomic_min(limit_out, row, j)  # kernel_analyzer: ignore[atomic]
+      break
+    packed_out[w, j, row] = wp.vec4(efm_K_val_in[w, k], efm_K_val_in[w, k + 1], efm_K_val_in[w, k + 2], float(c))
+
+
+@wp.func
+def _add_triple(s: float, v: wp.vec4, p: wp.array2d[float], w: int) -> float:
+  c = int(v[3])
+  return s + v[0] * p[w, c] + v[1] * p[w, c + 1] + v[2] * p[w, c + 2]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pcg_product_blocks(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # Data in:
+  M_in: wp.array2d[float],
+  efm_diag_in: wp.array2d[float],
+  efm_K_val_in: wp.array2d[float],
+  # In:
+  packed_in: wp.array3d[wp.vec4],
+  limit_in: wp.array[int],
+  p_in: wp.array2d[float],
+  done_in: wp.array[bool],
+  # Out:
+  ap_out: wp.array2d[float],
+  pap_out: wp.array2d[float],
+):
+  """Compute Ap and block partials of p'Ap for diagonal mass and assembled stiffness."""
+  w, block, lane = wp.tid()
+  if done_in[w]:
+    return
+  pap = float(0.0)
+  width = wp.block_dim()
+  for i in range(block * width + lane, p_in.shape[1], width * pap_out.shape[1]):
+    p = p_in[w, i]
+    s = efm_diag_in[w, i] * p
+    nnz = efm_K_rownnz[i]
+    count = wp.min(nnz // 3, limit_in[i])
+    # Issue several independent gathers while preserving the order of the row sum.
+    for group in range(count // 4):
+      for slot in range(4):
+        s = _add_triple(s, packed_in[w, 4 * group + slot, i], p_in, w)
+    for j in range(4 * (count // 4), count):
+      s = _add_triple(s, packed_in[w, j, i], p_in, w)
+    # Irregular columns and arbitrarily long rows keep their original CSR order.
+    start = efm_K_rowadr[i]
+    for k in range(start + 3 * count, start + nnz):
+      s += efm_K_val_in[w, k] * p_in[w, efm_K_colind[k]]
+    ap = M_in[w, i] * p + s
+    ap_out[w, i] = ap
+    pap += p * ap
+  total = wp.tile_sum(wp.tile(pap))[0]
+  if lane == 0:
+    pap_out[w, block] = total
+
+
+@wp.func
+def _pcg_sum_blocks(sums: wp.array2d[float], w: int, lane: int):
+  value = float(0.0)
+  if lane < sums.shape[1]:
+    value = sums[w, lane]
+  return wp.tile_sum(wp.tile(value))[0]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pcg_step_blocks(
+  # Data in:
+  qHDiagInv_in: wp.array2d[float],
+  # In:
+  p_in: wp.array2d[float],
+  ap_in: wp.array2d[float],
+  rz_in: wp.array[float],
+  pap_in: wp.array2d[float],
+  done_in: wp.array[bool],
+  # Data out:
+  qacc_out: wp.array2d[float],
+  # Out:
+  r_out: wp.array2d[float],
+  z_out: wp.array2d[float],
+  rr_out: wp.array2d[float],
+  rz_partial_out: wp.array2d[float],
+  old_rz_out: wp.array[float],
+):
+  w, block, lane = wp.tid()
+  if done_in[w]:
+    return
+  pap = _pcg_sum_blocks(pap_in, w, lane)
+  if block == 0 and lane == 0:
+    old_rz_out[w] = rz_in[w]
+  rr = float(0.0)
+  rz = float(0.0)
+  # Match the native nonpositive-curvature exit; a NaN must propagate, not converge.
+  if not (pap <= 0.0):
+    alpha = rz_in[w] / pap
+    width = wp.block_dim()
+    for i in range(block * width + lane, p_in.shape[1], width * rr_out.shape[1]):
+      qacc_out[w, i] += alpha * p_in[w, i]
+      r = r_out[w, i] - alpha * ap_in[w, i]
+      z = qHDiagInv_in[w, i] * r
+      r_out[w, i] = r
+      z_out[w, i] = z
+      rr += r * r
+      rz += r * z
+  norm = wp.tile_sum(wp.tile(rr))[0]
+  weighted = wp.tile_sum(wp.tile(rz))[0]
+  if lane == 0:
+    rr_out[w, block] = norm
+    rz_partial_out[w, block] = weighted
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _pcg_direction_blocks(
+  # Model:
+  opt_tolerance: wp.array[float],
+  # In:
+  bn_in: wp.array[float],
+  rr_in: wp.array2d[float],
+  rz_partial_in: wp.array2d[float],
+  old_rz_in: wp.array[float],
+  z_in: wp.array2d[float],
+  tol_floor: float,
+  max_iter: int,
+  # Out:
+  p_out: wp.array2d[float],
+  rz_out: wp.array[float],
+  done_out: wp.array[bool],
+  nsolving_out: wp.array[int],
+  iter_out: wp.array[int],
+):
+  w, block, lane = wp.tid()
+  # Each block reduces the same partials. Only the owner reads/writes done;
+  # converged worlds keep their final partials until the other worlds finish.
+  if bn_in[w] <= MJ_MINVAL:
+    return
+  rr = _pcg_sum_blocks(rr_in, w, lane)
+  rz = _pcg_sum_blocks(rz_partial_in, w, lane)
+  tol = wp.max(tol_floor, opt_tolerance[w % opt_tolerance.shape[0]])
+  converged = rr == 0.0 or rr < tol * tol * bn_in[w]
+  if block == 0 and lane == 0 and not done_out[w]:
+    it = iter_out[w] + 1
+    iter_out[w] = it
+    rz_out[w] = rz
+    done_out[w] = converged
+    if converged or it >= max_iter:
+      wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+  if not converged:
+    beta = math.safe_div(rz, old_rz_in[w])
+    width = wp.block_dim()
+    for i in range(block * width + lane, p_out.shape[1], width * rr_in.shape[1]):
+      p_out[w, i] = z_in[w, i] + beta * p_out[w, i]
+
+
 @cache_kernel
 def _pcg_check_convergence_warning(warn_overflow: int):
   @wp.kernel(module="unique", enable_backward=False)
@@ -7526,23 +7702,21 @@ def eff_solve(
     has_spring_or_damper and (m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable)
   )
 
-  # Fused per-world PCG kernel for diagonal-qH CSR systems (low actuator count avoids serial
-  # tid==0 bottleneck; large nv with small nworld stays on multi-CTA launches for SM occupancy).
-  if (
-    m.opt.iterations > 0
-    and has_flex_any
+  # Both specializations require an assembled flex operator and diagonal preconditioner.
+  diagonal_csr = (
+    has_flex_any
     and d.qHLD.shape[1] == 0
     and m.nefmK > 0
     and not m.efm_chol_active
     and not has_efm_tendon
-    and (not has_efm_actuator or m.nactuator <= 4)
     and not m.has_fluid
     and m.nflexrodedge == 0
-    and not has_efm_con(m, efm_con)
+    and not has_ext_efm_con
     and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
-    and not (m.efm_prec_exact and not has_ext_efm_con and skip is None)
-    and (m.nv <= 512 or d.nworld >= 32)
-  ):
+    and not (m.efm_prec_exact and skip is None)
+  )
+  # A single block per world suffices for small systems or large batches.
+  if diagonal_csr and m.opt.iterations > 0 and (not has_efm_actuator or m.nactuator <= 4) and (m.nv <= 512 or d.nworld >= 32):
     efm_r = wp.empty((d.nworld, m.nv), dtype=float)
     efm_p = wp.empty((d.nworld, m.nv), dtype=float)
     efm_Ap = wp.empty((d.nworld, m.nv), dtype=float)
@@ -7637,10 +7811,8 @@ def eff_solve(
   efm_bn = wp.empty(d.nworld, dtype=float)
   efm_done = wp.empty(d.nworld, dtype=bool)
   efm_nsolving = wp.empty(1, dtype=int)
-  efm_iter = wp.empty(1, dtype=int)
 
   efm_nsolving.fill_(d.nworld)
-  efm_iter.zero_()
   # allocated here since _pcg_iteration may run inside wp.capture_while
   flex_scratch = eff_mul_m_scratch(m, d)
   chol_scratch = wp.empty((d.nworld, 3 * m.nefmdof), dtype=float) if m.efm_chol_active else None
@@ -7673,7 +7845,67 @@ def eff_solve(
 
   max_it = m.opt.iterations
 
+  # Spread long rows and reductions across blocks for a few large worlds.
+  # Pack only when there is enough stiffness work to amortize the transpose.
+  parallel = (
+    diagonal_csr
+    and m.opt.integrator == IntegratorType.DISCRETE
+    and m.nC == m.nv
+    and not has_efm_actuator
+    and not m.opt.deterministic
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and skip is None
+    and 4096 <= m.nv <= 2**24  # Column indices in packed float4s must be exact.
+    and d.nworld <= 8
+    and qacc.device.is_cuda
+    and m.opt.graph_conditional
+    and max_it >= 8
+    and m.nefmK >= 12 * m.nv
+  )
+  efm_iter = wp.zeros(d.nworld if parallel else 1, dtype=int)
+  if parallel:
+    # One lane per block partial in the second reduction, even for very
+    # large systems. Each block visits the remaining rows by grid stride.
+    width = 256
+    grid = (d.nworld, min(width, (m.nv + width - 1) // width))
+    pap = wp.empty(grid, dtype=float)
+    rr = wp.empty(grid, dtype=float)
+    rz = wp.empty(grid, dtype=float)
+    old_rz = wp.empty(d.nworld, dtype=float)
+    slots = min(32, 2 * m.nefmK // (3 * m.nv))
+    packed = wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4)
+    limit = wp.full(m.nv, slots, dtype=int)
+    wp.launch(
+      _pack_csr_triples,
+      dim=(d.nworld, m.nv, 8),
+      inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val],
+      outputs=[packed, limit],
+    )
+
   def _pcg_iteration():
+    if parallel:
+      wp.launch_tiled(
+        _pcg_product_blocks,
+        dim=grid,
+        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.M, d.efm_diag, d.efm_K_val, packed, limit, efm_p, efm_done],
+        outputs=[efm_Ap, pap],
+        block_dim=width,
+      )
+      wp.launch_tiled(
+        _pcg_step_blocks,
+        dim=grid,
+        inputs=[d.qHDiagInv, efm_p, efm_Ap, efm_rz, pap, efm_done],
+        outputs=[qacc, efm_r, efm_z, rr, rz, old_rz],
+        block_dim=width,
+      )
+      wp.launch_tiled(
+        _pcg_direction_blocks,
+        dim=grid,
+        inputs=[m.opt.tolerance, efm_bn, rr, rz, old_rz, efm_z, tol_floor, max_it],
+        outputs=[efm_p, efm_rz, efm_done, efm_nsolving, efm_iter],
+        block_dim=width,
+      )
+      return
     eff_mul_m(m, d, efm_Ap, efm_p, skip=efm_done, efm_con=efm_con, flex_scratch=flex_scratch)
     wp.launch_tiled(
       _pcg_pAp_step_and_check_tiled,
@@ -7727,7 +7959,13 @@ def eff_solve(
 
   if max_it > 0:
     if m.opt.graph_conditional:
-      wp.capture_while(efm_nsolving, while_body=_pcg_iteration)
+
+      def _pcg_pair():
+        # Only pair iterations for even budgets. Each still checks convergence.
+        _pcg_iteration()
+        _pcg_iteration()
+
+      wp.capture_while(efm_nsolving, while_body=_pcg_pair if parallel and max_it % 2 == 0 else _pcg_iteration)
     else:
       for _ in range(max_it):
         _pcg_iteration()
