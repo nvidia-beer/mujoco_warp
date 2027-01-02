@@ -22,6 +22,8 @@ import warp as wp
 from absl.testing import parameterized
 
 import mujoco_warp as mjwarp
+from mujoco_warp._src import flex_topology
+from mujoco_warp._src import passive
 
 
 def _check_rebuilt_jac(mjm, mjd, m, d, world):
@@ -38,6 +40,85 @@ def _check_rebuilt_jac(mjm, mjd, m, d, world):
 
 
 class FlexTopologyTest(parameterized.TestCase):
+  @parameterized.parameters(1, 2)
+  def test_indexed_xyz_elasticity(self, nworld):
+    """Check the indexed force and Hessian paths on independent deformations of one topology."""
+    spec = mujoco.MjSpec.from_string("""
+      <mujoco>
+        <option integrator="discrete" solver="CG" jacobian="sparse" gravity="0 0 0" tolerance="1e-6"/>
+        <worldbody>
+          <flexcomp name="solid" type="grid" dim="3" count="3 3 3" spacing=".1 .1 .1" radius=".005">
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    spec.flexes[0].elastic3d = 1
+    model = spec.compile()
+    m = mjwarp.put_model(model)
+    m.opt.run_collision_detection = False
+    self.assertTrue(m.flex_rebuild_prefix.aligned_xyz and m.tet_only_elasticity and not m.opt.deterministic)
+    # Use the workspace index on a compact topology. The index is shared;
+    # all forces, Hessian entries and integration state must be per world.
+    m.efm_xyz = (wp.zeros(m.nefmK // 9, dtype=wp.vec3i), wp.full(m.nv, -1, dtype=int))
+    wp.launch(
+      flex_topology._index_xyz_blocks,
+      dim=m.nefmK // 9,
+      inputs=[m.nflexvert, m.flex_edge, m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind],
+      outputs=list(m.efm_xyz),
+    )
+    self.assertTrue((m.efm_xyz[1].numpy() >= 0).all())
+    d = mjwarp.make_data(model, nworld=nworld, nconmax=0, njmax=0, njmax_nnz=0)
+    rng = np.random.default_rng(42)
+    q = rng.normal(0, 0.0005, (nworld, m.nq)).astype(np.float32)
+    v = rng.normal(0, 0.02, (nworld, m.nv)).astype(np.float32)
+    d.qpos.assign(q)
+    d.qvel.assign(v)
+    d.qfrc_spring.fill_(wp.inf)
+    d.flexedge_hessian.view(float).fill_(wp.inf)
+    d.flexvert_hessian.view(float).fill_(wp.inf)
+    mjwarp.step(m, d)
+    np.testing.assert_array_equal(d.overflow.numpy(), 0)
+    for field in (d.qfrc_spring, d.flexedge_hessian, d.flexvert_hessian, d.qvel):
+      values = field.numpy()
+      self.assertTrue(np.isfinite(values).all())
+      if nworld == 2:
+        self.assertFalse(np.allclose(values[0], values[1]))
+    for world in range(nworld):
+      ref = mujoco.MjData(model)
+      ref.qpos[:] = q[world]
+      ref.qvel[:] = v[world]
+      mujoco.mj_step(model, ref)
+      np.testing.assert_allclose(d.qfrc_spring.numpy()[world], ref.qfrc_spring, atol=1e-5, rtol=1e-5)
+      np.testing.assert_allclose(d.qvel.numpy()[world], ref.qvel, atol=1e-5, rtol=1e-5)
+
+  def test_xyz_block_alignment(self):
+    """Local XYZ slides do not imply world-aligned Cartesian stiffness blocks."""
+    spec = mujoco.MjSpec.from_string("""
+      <mujoco>
+        <option integrator="discrete" solver="CG" jacobian="sparse"/>
+        <worldbody>
+          <flexcomp name="solid" type="grid" dim="3" count="2 2 2" spacing=".1 .1 .1" radius=".005">
+            <elasticity young="1000" poisson=".3" damping=".001"/>
+            <contact selfcollide="none" contype="0" conaffinity="0"/>
+          </flexcomp>
+        </worldbody>
+      </mujoco>
+    """)
+    spec.flexes[-1].elastic3d = 1
+    model = spec.compile()
+    self.assertTrue(mjwarp.put_model(model).flex_rebuild_prefix.aligned_xyz)
+
+    model.body_quat[-1] = (0.8, 0, 0.6, 0)
+    prefix = mjwarp.put_model(model).flex_rebuild_prefix
+    self.assertTrue(prefix.certified)
+    self.assertFalse(prefix.aligned_xyz)
+
+    model.body_quat[-1] = (1, 0, 0, 0)
+    model.jnt_axis[-3:] = ((0, 1, 0), (-1, 0, 0), (0, 0, 1))
+    self.assertFalse(mjwarp.put_model(model).flex_rebuild_prefix.aligned_xyz)
+
   @parameterized.parameters("body order", "plastic", "keyframe", "body_mass", "jnt_axis", "dof_damping", "qpos0")
   def test_rebuild_rejects_unsupported_layout(self, case):
     if not wp.get_device().is_cuda:
@@ -213,6 +294,46 @@ class FlexTopologyTest(parameterized.TestCase):
     wp.copy(data.qvel[:, 6 * nfree :], d.qvel[:, 6 * nfree :])
     data.qfrc_applied.assign(applied)
     d.qfrc_applied.assign(applied)
+    if nworld == 1 and not multiple and not undamped_first:
+      workspace = mjwarp.FlexWorkspace(source, old, m.nflexvert, m.nflexelem, m.nflexedge)
+      self.assertEqual(workspace.model.efm_xyz is not None, nfree == 0)
+      self.assertIsNone(edited.efm_xyz)
+      with wp.ScopedCapture() as capture:
+        mjwarp.step(workspace.model, workspace.data)
+      # Grow, shrink, then refill the same launch dimensions. A spare row
+      # must neither retain a previous load nor affect the active solution.
+      for compact, state in ((edited, data), (source, old), (edited, data)):
+        workspace.bind(compact, state)
+        hessians = (workspace.data.flexvert_hessian, workspace.data.flexedge_hessian)
+        for matrix in hessians:
+          matrix.view(float).fill_(wp.inf)
+        wp.capture_launch(capture.graph)
+        cached = [matrix.numpy().copy() for matrix in hessians]
+        for matrix, active in zip(cached, (compact.nflexvert, compact.nflexedge), strict=True):
+          self.assertTrue(np.isfinite(matrix).all())
+          np.testing.assert_array_equal(matrix[:, active:], 0.0)
+        # Repeated requests within the same metric must not clear valid blocks.
+        self.assertTrue(workspace.data.flex_hessian_valid.numpy().all())
+        passive.flex_hessian(workspace.model, workspace.data)
+        for matrix, expected in zip(hessians, cached, strict=True):
+          np.testing.assert_array_equal(matrix.numpy(), expected)
+        saved = {key: wp.clone(getattr(state, key)) for key in ("qpos", "qvel", "time", "qacc_warmstart")}
+        mjwarp.step(compact, state)
+        actual = workspace.data.efm_K_val.numpy()
+        np.testing.assert_allclose(actual[:, : compact.nefmK], state.efm_K_val.numpy(), atol=1e-7)
+        np.testing.assert_array_equal(actual[:, compact.nefmK :], 0.0)
+        np.testing.assert_allclose(
+          workspace.data.qHDiagInv.numpy()[:, : compact.nv], state.qHDiagInv.numpy(), rtol=1e-5, atol=1e-7
+        )
+        for key in ("qpos", "qvel"):
+          actual, expected = getattr(workspace.data, key).numpy(), getattr(state, key).numpy()
+          np.testing.assert_allclose(actual[:, : expected.shape[1]], expected, atol=1e-5)
+          np.testing.assert_array_equal(actual[:, expected.shape[1] :], 0.0)
+        for key, value in saved.items():
+          wp.copy(getattr(state, key), value)
+      _, larger, too_large = scene([5])
+      with self.assertRaisesRegex(ValueError, "Incompatible"):
+        workspace.bind(larger, too_large)
     mjwarp.step(edited, data)
     mjwarp.step(m, d)
     np.testing.assert_array_equal(data.time.numpy(), d.time.numpy())

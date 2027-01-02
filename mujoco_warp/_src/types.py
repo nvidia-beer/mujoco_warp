@@ -1393,6 +1393,7 @@ class Callback:
     act_bias: custom actuator biases, writes to ``Data.actuator_force``
     sensor: custom sensors, writes to ``Data.sensordata``
     contactfilter: custom contact filtering, writes to ``Data.contact``
+    flex_predict: optional smooth XYZ flex solve proposal ``(model, data, rhs, acceleration_out)``
   """
 
   passive: Callable | None = None
@@ -1402,6 +1403,7 @@ class Callback:
   act_bias: Callable | None = None
   sensor: Callable | None = None
   contactfilter: Callable | None = None
+  flex_predict: Callable | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1409,6 +1411,7 @@ class FlexPrefix:
   """Compiled spans to retain when replacing the trailing XYZ solid."""
 
   certified: bool = False
+  aligned_xyz: bool = False
   ntree: int = 0
   njnt: int = 0
   nq: int = 0
@@ -1868,6 +1871,7 @@ class Model:
     efm_K_rownnz: row non-zeros in effective flex stiffness CSR (nv,)
     efm_K_rowadr: row addresses in effective flex stiffness CSR (nv,)
     efm_K_colind: column indices in effective flex stiffness CSR (nefmK,)
+    efm_xyz: optional CSR block sources and diagonal offsets for an aligned XYZ workspace
     efm_dofid: starting DOF index for each covered flex triple (nefmdof,)
     efm_L_dofid: global DOF index for each permuted Cholesky row (3*nefmdof,)
     efm_L_rownnz: row non-zeros in 1D rod effective Cholesky factor (3*nefmdof,)
@@ -2573,6 +2577,7 @@ class Model:
   efm_K_rownnz: array("nv", int)
   efm_K_rowadr: array("nv", int)
   efm_K_colind: array("nefmK", int)
+  efm_xyz: tuple[wp.array, wp.array] | None
   efm_dofid: array("nefmdof", int)
   efm_L_dofid: array("nefm_3dof", int)
   efm_L_rownnz: array("nefm_3dof", int)
@@ -3158,6 +3163,8 @@ class Data:
     efm_fluid: fluid drag blocks in M's sparsity pattern        (nworld, nC)
     efm_ca: actuation-stage smooth-force shift                  (nworld, nv)
     efm_K_val: effective flex stiffness CSR values              (nworld, nefmK)
+    efm_K_triples: optional workspace PCG row triples and valid prefix limits for this metric
+    efm_pcg: optional solid PCG replay; false requests a direct solve
     efm_L_val: 1D rod effective Cholesky factor values          (nworld, nefmL)
     qHLD: factor of modified mass matrix qH                     (nworld, qld_total)
     efm_ts: tendon metric scale h^2*k + h*b                     (nworld, ntendon)
@@ -3392,6 +3399,8 @@ class Data:
   capblock_num: array("nworld", "ncapblock", int)
   capblock_beta: array("nworld", "ncapblock", vec8)
   capblock_weight: array("nworld", "ncapblock", vec9)
+  efm_K_triples: tuple[wp.array, wp.array] | None = None
+  efm_pcg: Callable | None = None
 
 
 @dataclasses.dataclass

@@ -4948,7 +4948,8 @@ def fwd_acceleration(m: Model, d: Data, factorize: bool = False):
     elif (small := solver.independent_metric_block(m, d)) is not None:
       solver.eff_solve_partitioned(m, d, small)
     else:
-      derivative.eff_solve(m, d, d.qacc_smooth)
+      predict = m.callback.flex_predict if m.flex_rebuild_prefix.nv == 0 else None
+      derivative.eff_solve(m, d, d.qacc_smooth, flex_predict=predict)
   elif factorize:
     # the CG solver (solve_m for Mgrad) and noslip (M^-1 J') read the factor
     store_factor = (m.opt.solver == SolverType.CG) or (m.opt.noslip_iterations > 0)

@@ -2822,6 +2822,30 @@ def _flex_hessian_clear(
       flexedge_hessian_out[worldid, tid] = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
 
+_CLEAR_PER_LANE = 8
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _flex_hessian_clear_xyz(
+  # Data in:
+  flex_hessian_valid_in: wp.array2d[bool],
+  # Data out:
+  flexvert_hessian_out: wp.array2d[float],
+  flexedge_hessian_out: wp.array2d[float],
+):
+  worldid, block, lane = wp.tid()
+  if flex_hessian_valid_in[worldid, 0]:
+    return
+  # A single workspace flex owns every block, including padding. Clear
+  # adjacent scalars instead of issuing stores six or nine floats apart.
+  for j in range(_CLEAR_PER_LANE):
+    i = (block * _CLEAR_PER_LANE + j) * wp.block_dim() + lane
+    if i < flexvert_hessian_out.shape[1]:
+      flexvert_hessian_out[worldid, i] = 0.0
+    if i < flexedge_hessian_out.shape[1]:
+      flexedge_hessian_out[worldid, i] = 0.0
+
+
 @cache_kernel
 def _flex_hessian_elem(tet_only: bool, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -2877,6 +2901,8 @@ def _flex_hessian_elem(tet_only: bool, deterministic: bool = False):
     nvrt = 4 if wp.static(tet_only) else dim + 1
     nedge = 6 if wp.static(tet_only) else (3 if dim == 2 else 6)
     elem_data_adr = flex_elemdataadr[f] + local_elemid * nvrt
+    if wp.static(tet_only) and flex_elem[elem_data_adr] == flex_elem[elem_data_adr + 1]:
+      return  # inactive workspace element
     vbase = flex_vertadr[f]
     ebase = flex_edgeadr[f]
     ee_base = flex_elemedgeadr[f] + local_elemid * nedge
@@ -3000,6 +3026,8 @@ def _flex_hessian_diag(deterministic: bool = False):
 
     va = flex_vertadr[f]
     vert = flex_edge[edgeid]
+    if vert[0] == vert[1]:
+      return
     block = flexedge_hessian_in[worldid, edgeid]
     d0 = vec6(
       -block[0, 0],
@@ -3028,7 +3056,20 @@ def flex_hessian(m: Model, d: Data):
   if m.nflex == 0:
     return
   nclear = max(m.nflexvert, m.nflexedge)
-  if nclear > 0:
+  if m.efm_xyz is not None:
+    # Warp executes a tiled CPU launch with one lane, including on the last partial tile.
+    block = 128 if d.qvel.device.is_cuda else 1
+    span = block * _CLEAR_PER_LANE
+    vertices = d.flexvert_hessian.view(float).reshape((d.nworld, 6 * m.nflexvert))
+    edges = d.flexedge_hessian.view(float).reshape((d.nworld, 9 * m.nflexedge))
+    wp.launch_tiled(
+      _flex_hessian_clear_xyz,
+      dim=(d.nworld, (max(vertices.shape[1], edges.shape[1]) + span - 1) // span),
+      inputs=[d.flex_hessian_valid],
+      outputs=[vertices, edges],
+      block_dim=block,
+    )
+  elif nclear > 0:
     wp.launch(
       _flex_hessian_clear,
       dim=(d.nworld, nclear),
@@ -3072,6 +3113,7 @@ def flex_hessian(m: Model, d: Data):
         d.flexedge_length,
       ],
       outputs=[d.flexedge_hessian],
+      block_dim=32 if m.efm_xyz is not None and not det_atomics else 256,
     )
     wp.launch(
       _flex_hessian_diag(det_atomics),
@@ -3267,6 +3309,8 @@ def _flex_hessian_mul_edge(check_skip: bool, deterministic: bool = False):
       return
     va = flex_vertadr[f]
     v = flex_edge[edgeid]
+    if v[0] == v[1]:
+      return
     v0 = va + v[0]
     v1 = va + v[1]
     block = flexedge_hessian_in[worldid, edgeid]
@@ -4254,7 +4298,8 @@ def flex_rod_mul(
 
 
 @cache_kernel
-def _flex_elasticity(tet_only: bool, deterministic: bool = False):
+def _flex_elasticity(tet_only: bool, deterministic: bool = False, centered: bool = False):
+  spring_output = wp.array3d[float] if centered else wp.array2d[wp.spatial_vector]
   module_options = {"enable_backward": False}
   if deterministic:
     module_options["deterministic"] = wp.DeterministicMode.RUN_TO_RUN
@@ -4290,7 +4335,7 @@ def _flex_elasticity(tet_only: bool, deterministic: bool = False):
     dsbl_spring: bool,
     dsbl_damper: bool,
     # Out:
-    flex_spring_body_force_out: wp.array2d[wp.spatial_vector],
+    flex_spring_body_force_out: spring_output,
     flex_damper_body_force_out: wp.array2d[wp.spatial_vector],
   ):
     worldid, elemid = wp.tid()
@@ -4333,6 +4378,8 @@ def _flex_elasticity(tet_only: bool, deterministic: bool = False):
     )
 
     elem_data_adr = flex_elemdataadr[f] + local_elemid * (dim + 1)
+    if wp.static(tet_only) and flex_elem[elem_data_adr] == flex_elem[elem_data_adr + 1]:
+      return  # inactive workspace element
     vbase = flex_vertadr[f]
 
     vert_body = wp.vec4i(-1, -1, -1, -1)
@@ -4414,8 +4461,18 @@ def _flex_elasticity(tet_only: bool, deterministic: bool = False):
         offset = body_xipos - node_pos
         if not dsbl_spring:
           frc_s = force_spring[v]
-          spatial_frc_s = wp.spatial_vector(frc_s, -wp.cross(offset, frc_s))
-          wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, spatial_frc_s)
+          if wp.static(centered):
+            # XYZ nodes usually coincide with their body centers. Check each
+            # moment arm in its own world before omitting the torque atomics.
+            for axis in range(3):
+              wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, axis, frc_s[axis])
+            if offset[0] != 0.0 or offset[1] != 0.0 or offset[2] != 0.0:
+              torque = -wp.cross(offset, frc_s)
+              for axis in range(3):
+                wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, 3 + axis, torque[axis])
+          else:
+            spatial_frc_s = wp.spatial_vector(frc_s, -wp.cross(offset, frc_s))
+            wp.atomic_add(flex_spring_body_force_out, worldid, bodyid, spatial_frc_s)
         if kD != 0.0 and not snh:
           frc_d = force_damper[v]
           spatial_frc_d = wp.spatial_vector(frc_d, -wp.cross(offset, frc_d))
@@ -5557,8 +5614,9 @@ def passive(m: Model, d: Data):
 
   if has_flex_body_force and (not dsbl_spring or not dsbl_damper):
     if m.has_flex_elasticity:
+      centered = m.efm_xyz is not None and m.tet_only_elasticity and not det_atomics
       wp.launch(
-        _flex_elasticity(m.tet_only_elasticity, det_atomics),
+        _flex_elasticity(m.tet_only_elasticity, det_atomics, centered),
         dim=(d.nworld, m.nflexelem),
         inputs=[
           m.opt.timestep,
@@ -5588,7 +5646,7 @@ def passive(m: Model, d: Data):
           dsbl_damper,
         ],
         outputs=[
-          flex_spring_body_force,
+          flex_spring_body_force.view(float) if centered else flex_spring_body_force,
           flex_damper_body_force,
         ],
         block_dim=m.block_dim.flex_elasticity,

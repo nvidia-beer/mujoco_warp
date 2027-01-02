@@ -8319,7 +8319,15 @@ def eff_solve_partitioned(m: types.Model, d: types.Data, small: types.Model):
   # but skip their serial tridiagonal solves and widen the per-world reductions.
   block_dim = dataclasses.replace(m.block_dim, eff_pcg=1024)
   trailing = dataclasses.replace(m, nflexrodedge=0, block_dim=block_dim)
-  derivative.eff_solve(trailing, d, d.qacc_smooth, qfrc=rhs)
+  prefix = m.flex_rebuild_prefix
+  if not (
+    d.efm_pcg is not None
+    and prefix.certified
+    and prefix.nv == small.nv
+    and m.callback.flex_predict is None
+    and d.efm_pcg(trailing, d, rhs)
+  ):
+    derivative.eff_solve(trailing, d, d.qacc_smooth, qfrc=rhs, flex_predict=m.callback.flex_predict)
   leading = wp.empty((d.nworld, small.nv), dtype=float)
   eff_solve_newton(small, d, leading)
   wp.copy(d.qacc_smooth[:, : small.nv], leading)

@@ -404,6 +404,18 @@ def _flex_rebuild_prefix(mjm: mujoco.MjModel, m: types.Model) -> types.FlexPrefi
   edge = int(mjm.flex_edgeadr[first])
   return types.FlexPrefix(
     certified=True,
+    # In this layout each Cartesian Hessian block owns exactly one CSR
+    # destination per direction, with no body rotation or shared DOF.
+    aligned_xyz=bool(
+      nv == 0
+      and mjm.nflex == 1
+      and not mjm.flex_rigid[0]
+      and adr[0] == 0
+      and m.nefmK == 9 * (n + 2 * mjm.nflexedge)
+      and np.all(mjm.body_quat[1:] == (1, 0, 0, 0))
+      and np.all(mjm.jnt_type == mujoco.mjtJoint.mjJNT_SLIDE)
+      and np.all(mjm.jnt_axis.reshape(n, 3, 3) == np.eye(3))
+    ),
     ntree=mjm.ntree - n,
     njnt=mjm.njnt - 3 * n,
     nq=mjm.nq - 3 * n,

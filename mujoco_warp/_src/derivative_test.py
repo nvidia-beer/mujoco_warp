@@ -5923,10 +5923,8 @@ class DerivativeTest(parameterized.TestCase):
     np.testing.assert_allclose(ap.numpy(), expected, atol=1e-6, rtol=1e-6)
     np.testing.assert_allclose(dot.numpy()[:, 0], (p * expected).sum(axis=1), atol=1e-5, rtol=1e-6)
 
-  @parameterized.parameters(1, 2)
-  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
-  def test_parallel_pcg_residual(self, nworld):
-    """Check the packed product against the ordinary CSR operator, including graph replay."""
+  def _parallel_pcg_fixture(self, nworld):
+    """An assembled XYZ metric large enough to exercise multi-block reductions."""
     _, _, m, d = test_data.fixture(
       xml="""
       <mujoco>
@@ -5953,10 +5951,24 @@ class DerivativeTest(parameterized.TestCase):
     loads[0, ::13] = 0.01
     if nworld == 2:
       loads[1, 1::3] = 0.02
+    return m, d, loads
+
+  def _reserve_pcg_rows(self, m, d):
+    slots = derivative.eff_pcg_slots(m, d)
+    self.assertGreater(slots, 0)
+    d.efm_K_triples = wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4), wp.zeros(m.nv, dtype=int)
+    return d.efm_K_triples
+
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
+  def test_parallel_pcg_residual(self, nworld):
+    """Replay must publish fresh rows and solve the current load, including a zero RHS."""
+    m, d, loads = self._parallel_pcg_fixture(nworld)
     rhs = wp.array(loads, dtype=float)
     out = wp.empty_like(d.qacc_smooth)
     product = wp.empty_like(out)
     derivative.eff_solve(m, d, out, qfrc=rhs)
+    packed, limit = self._reserve_pcg_rows(m, d)
     with wp.ScopedCapture() as capture:
       derivative.eff_solve(m, d, out, qfrc=rhs)
     for replay in range(2):
@@ -5965,7 +5977,10 @@ class DerivativeTest(parameterized.TestCase):
         rhs.assign(loads)
       out.fill_(wp.inf)
       d.overflow.zero_()
+      packed.fill_(wp.vec4(wp.inf, wp.inf, wp.inf, 0.0))
+      limit.zero_()
       wp.capture_launch(capture.graph)
+      np.testing.assert_array_equal(limit.numpy(), packed.shape[1])
       derivative.eff_mul_m(m, d, product, out)
       np.testing.assert_array_equal(d.overflow.numpy(), 0)
       error = np.linalg.norm(product.numpy() - loads, axis=1)
@@ -5973,15 +5988,54 @@ class DerivativeTest(parameterized.TestCase):
       if replay:
         np.testing.assert_array_equal(out.numpy()[0], 0)
 
-    # A nonconverged world must still report overflow at either an odd or
-    # even cap, independently of a zero-load world in the same batch.
-    loads.fill(0)
-    loads[0, ::13] = 0.01
-    rhs.assign(loads)
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
+  def test_parallel_pcg_prediction_metric(self, nworld):
+    """The predictor must match CSR bit for bit, even after a rebuild invalidates the pack."""
+    m, d, loads = self._parallel_pcg_fixture(nworld)
+    packed, limit = self._reserve_pcg_rows(m, d)
+    out = wp.empty_like(d.qacc_smooth)
+    derivative.eff_solve(m, d, out, qfrc=wp.array(loads, dtype=float))
+    np.testing.assert_array_equal(limit.numpy(), packed.shape[1])
+    candidate = wp.array(np.random.default_rng(14).normal(size=loads.shape).astype(np.float32))
+    product = wp.empty_like(out)
+    done = wp.zeros(nworld, dtype=bool)
+
+    def check_product():
+      derivative.eff_mul_m(m, d, product, candidate)
+      out.fill_(wp.inf)
+      wp.launch(
+        derivative._prediction_product,
+        dim=(nworld, m.nv),
+        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.M, d.efm_diag, d.efm_K_val, packed, limit, candidate, done],
+        outputs=[out],
+      )
+      expected = product.numpy().copy()
+      expected[done.numpy()] = np.inf
+      np.testing.assert_array_equal(out.numpy(), expected)
+
+    check_product()
+    done[:1].fill_(True)
+    check_product()
+    done.zero_()
+    derivative.eff_build(m, d)
+    np.testing.assert_array_equal(limit.numpy(), 0)
+    packed.fill_(wp.vec4(wp.inf, wp.inf, wp.inf, 0.0))
+    check_product()
+
+  @parameterized.parameters(1, 2)
+  @absltest.skipIf(not wp.get_device().is_cuda, "Large-world CUDA reductions.")
+  def test_parallel_pcg_iteration_limit(self, nworld):
+    """Odd and even iteration caps must flag only the unconverged world."""
+    m, d, loads = self._parallel_pcg_fixture(nworld)
+    loads[1:] = 0
+    rhs = wp.array(loads, dtype=float)
+    out = wp.empty_like(d.qacc_smooth)
     m.opt.tolerance.fill_(1e-12)
     m.opt.warn_overflow &= ~types.OverflowType.ITERATIONS
     for cap in (8, 9):
       m.opt.iterations = cap
+      out.fill_(wp.inf)
       d.overflow.zero_()
       derivative.eff_solve(m, d, out, qfrc=rhs, tol_floor=1e-12)
       self.assertTrue(int(d.overflow.numpy()[0]) & int(types.OverflowType.ITERATIONS))

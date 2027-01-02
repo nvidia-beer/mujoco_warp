@@ -39,6 +39,8 @@ from mujoco_warp._src.collision_primitive import primitive_narrowphase as primit
 from mujoco_warp._src.collision_sdf import sdf_narrowphase as sdf_narrowphase
 from mujoco_warp._src.constraint import make_constraint as make_constraint
 from mujoco_warp._src.derivative import deriv_smooth_vel as deriv_smooth_vel
+from mujoco_warp._src.flex_pcg import FlexPCG as FlexPCG
+from mujoco_warp._src.flex_topology import FlexWorkspace as FlexWorkspace
 from mujoco_warp._src.flex_topology import rebuild_flex as rebuild_flex
 from mujoco_warp._src.forward import discrete as discrete
 from mujoco_warp._src.forward import euler as euler
@@ -66,6 +68,7 @@ from mujoco_warp._src.io import reset_data as reset_data
 from mujoco_warp._src.io import reset_data_keyframe as reset_data_keyframe
 from mujoco_warp._src.ipc import ipc as ipc
 from mujoco_warp._src.island import island as island
+from mujoco_warp._src.learned_flex import LearnedFlex as LearnedFlex
 from mujoco_warp._src.passive import passive as passive
 from mujoco_warp._src.ray import ray as ray
 from mujoco_warp._src.ray import rays as rays

@@ -20,6 +20,7 @@ from copy import copy
 
 import warp as wp
 
+from mujoco_warp._src import derivative
 from mujoco_warp._src import io
 from mujoco_warp._src import passive
 from mujoco_warp._src import types
@@ -448,6 +449,7 @@ def _tree_groups(
 
 def _xyz(m, rest, mass, damping, p):
   """Keep the fixed trees and replace only the independent XYZ slide trees."""
+  m.efm_xyz = None
   n = rest.size
   old_n = m.ntree - p.ntree
   m.ntree = m.nbranch = p.ntree + n
@@ -653,6 +655,21 @@ def _awake(
   dof_awake_ind_out[world, i] = i
 
 
+def _supports_xyz(m):
+  return (
+    m.flex_rebuild_prefix.certified
+    and not m.has_non_simple_flex
+    and m.opt.integrator == types.IntegratorType.DISCRETE
+    and m.opt.solver == types.SolverType.CG
+    and not m.opt.run_collision_detection
+    and not (m.opt.enableflags & (types.EnableBit.SLEEP | types.EnableBit.IPC))
+    and not m.efm_chol_active
+    and not m.has_fluid
+    and m.is_sparse
+    and not (m.ngeom or m.nactuator or m.nsensor or m.ntendon)
+  )
+
+
 def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, damping, flex_counts=None, flex_size=None):
   """Stage an XYZ remesh without changing the live model or data.
 
@@ -673,19 +690,8 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
     raise ValueError("Remeshing cannot resize plastic state outside a fixed rod prefix.")
   if not p.certified:
     raise ValueError("Independent fixed trees must precede centered XYZ solids in body order.")
-  if not (
-    (p.nv == m.efm_constraint_nv if p.nflex else not (m.neq or d.njmax))
-    and not m.has_non_simple_flex
-    and m.opt.integrator == types.IntegratorType.DISCRETE
-    and m.opt.solver == types.SolverType.CG
-    and not m.opt.run_collision_detection
-    and not (m.opt.enableflags & (types.EnableBit.SLEEP | types.EnableBit.IPC))
-    and not m.efm_chol_active
-    and not m.has_fluid
-    and m.is_sparse
-    and not (m.ngeom or m.nactuator or m.nsensor or m.ntendon)
-    and d.qpos.device.is_cuda
-  ):
+  fixed_constraints = p.nv == m.efm_constraint_nv if p.nflex else not (m.neq or d.njmax)
+  if not (fixed_constraints and _supports_xyz(m) and d.qpos.device.is_cuda):
     raise ValueError("Remeshing requires independent direct XYZ tetrahedral flexes with sparse discrete CG on CUDA.")
   if m.nkey and rest.size != m.nflexvert - p.nflexvert:
     raise ValueError("Remeshing cannot change the width of keyframe qpos and qvel.")
@@ -740,9 +746,13 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
   m.flexelem_weight0 = _resize(m.flexelem_weight0, m.nflexelem, p.nflexelem)
   m.flexelem_weight0[p.nflexelem :].zero_()
   _connectivity(m, lengths, p)
+  return m, _resize_data(m, d, p)
 
+
+def _resize_data(m, d, p):
   previous = d
-  d = dataclasses.replace(previous, efc=copy(previous.efc), contact=copy(previous.contact))
+  # A staged edit must not borrow the committed world's replay scratch.
+  d = dataclasses.replace(previous, efc=copy(previous.efc), contact=copy(previous.contact), efm_K_triples=None, efm_pcg=None)
   dims = {**vars(m), "nworld": d.nworld}
   # Equality rows and their sparse capacity belong to the prefix. Resize
   # DOF-dependent workspaces (including efc.Ma) and isolate all writable state.
@@ -771,4 +781,163 @@ def rebuild_flex(m, d, *, rest, mass, vert0, elements, stiffness, lengths, dampi
     a.fill_(-1)
   warp_util.mark_batched(m)
   warp_util.mark_batched(d)
-  return m, d
+  return d
+
+
+@wp.kernel(enable_backward=False)
+def _index_xyz_blocks(
+  # Model:
+  nflexvert: int,
+  flex_edge: wp.array[wp.vec2i],
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # Out:
+  blocks_out: wp.array[wp.vec3i],
+  diagonal_out: wp.array[int],
+):
+  # Both compiler and device rebuild produce sorted, full 3x3 blocks.
+  # Store sources in CSR order so adjacent lanes write adjacent triples.
+  source = wp.tid()
+  row = int(source)
+  col = int(source)
+  if source >= nflexvert:
+    edge = flex_edge[(source - nflexvert) // 2]
+    if edge[0] == edge[1]:
+      return  # inactive workspace edge
+    side = (source - nflexvert) % 2
+    row = edge[side]
+    col = edge[1 - side]
+  start = efm_K_rowadr[3 * row]
+  width = efm_K_rownnz[3 * row]
+  if width == 0:
+    return  # inactive vertex
+  addr = derivative._find_csr_col(start, width, 3 * col, efm_K_colind)
+  if addr < 0:
+    return
+  slot = start // 9 + (addr - start) // 3
+  blocks_out[slot] = wp.vec3i(addr, width, source)
+  if row == col:
+    for k in range(3):
+      diagonal_out[3 * row + k] = addr + k * (width + 1)
+
+
+class FlexWorkspace:
+  """Fixed launch dimensions for replay of a single editable XYZ solid.
+
+  The compact model remains the source of topology. The workspace is private
+  execution storage: unused slides are independent zero-load identity rows.
+  Apply gravity as an external load on active rows only. The fixed prefix,
+  timestep and solver options must not change between binds.
+  Bind only between launches, after committing an edit.
+  """
+
+  def __init__(self, model: types.Model, data: types.Data, vertices: int, elements: int, edges: int):
+    p = model.flex_rebuild_prefix
+    if not (
+      _supports_xyz(model)
+      and model.nflex == 1
+      and not (model.nkey or model.nplastic or model.neq or p.nflex)
+      and not model.opt.gravity.numpy().any()
+      and data.nworld == 1
+      and data.njmax == 0
+      and data.qpos.device.is_cuda
+      and vertices >= model.nflexvert
+      and elements >= model.nflexelem
+      and edges >= model.nflexedge
+    ):
+      raise ValueError("Expected a reserved, unconstrained, single-world XYZ flex.")
+    m = self.model = copy(model)
+    _xyz(m, wp.zeros(vertices, dtype=wp.vec3), wp.ones(vertices, dtype=float), 0.0, p)
+    m.nflexelem, m.nflexelemdata, m.nflexelemedge = elements, 4 * elements, 6 * elements
+    m.nflexstiffness = 24 * elements
+    m.nflexedge, m.nJfe = edges, 6 * edges
+    m.nefmK = 9 * (vertices + 2 * edges)
+    _flex_ranges(m, [(vertices, elements)], p)
+    # Allocate only the topology-dependent arrays read by the discrete step.
+    dims = vars(m)
+    for name in self._topology:
+      field = types.Model.__annotations__[name]
+      setattr(m, name, wp.zeros(dims[field.shape[0]], dtype=field.dtype))
+    if p.aligned_xyz:
+      m.efm_xyz = (wp.zeros(m.nefmK // 9, dtype=wp.vec3i), wp.full(m.nv, -1, dtype=int))
+    self.data = _resize_data(m, data, p)
+    if p.aligned_xyz and (slots := derivative.eff_pcg_slots(m, self.data)):
+      # Keep the pack alive beyond the PCG loop for subsequent products on the same metric.
+      self.data.efm_K_triples = (wp.empty((1, slots, m.nv), dtype=wp.vec4), wp.zeros(m.nv, dtype=int))
+
+  _topology = (
+    "flex_size",
+    "flex_vert0",
+    "flex_elem",
+    "flex_elemedge",
+    "flex_stiffness",
+    "flex_edge",
+    "flex_edgeflexid",
+    "flexedge_length0",
+    "flexedge_J_rownnz",
+    "flexedge_J_rowadr",
+    "flexedge_J_colind",
+    "flexedge_rigid",
+    "efm_K_rownnz",
+    "efm_K_rowadr",
+    "efm_K_colind",
+  )
+
+  def fits(self, model: types.Model) -> bool:
+    m = self.model
+    return (
+      _supports_xyz(model)
+      and model.flex_rebuild_prefix == m.flex_rebuild_prefix
+      and not (model.nkey or model.nplastic or model.neq)
+      and model.opt.iterations == m.opt.iterations
+      and model.opt.disableflags == m.opt.disableflags
+      and model.opt.enableflags == m.opt.enableflags
+      and model.body_mass.device == m.body_mass.device
+      and model.nflex == 1
+      and model.nflexvert <= m.nflexvert
+      and model.nflexelem <= m.nflexelem
+      and model.nflexedge <= m.nflexedge
+      and model.nefmK <= m.nefmK
+      and model.nJfe <= m.nJfe
+    )
+
+  def bind(self, model: types.Model, data: types.Data):
+    """Publish compact arrays into the same pointers used by the captured step."""
+    m, d = self.model, self.data
+    if not self.fits(model) or data.nworld != 1 or data.qpos.device != d.qpos.device:
+      raise ValueError("Incompatible flex replay layout.")
+    if d.efm_K_triples is not None:
+      d.efm_K_triples[1].zero_()
+    for name in self._topology:
+      src, dst = getattr(model, name), getattr(m, name)
+      wp.copy(dst, src, count=src.size)
+      if src.size < dst.size:
+        dst[src.size :].zero_()
+    if m.efm_xyz is not None:
+      blocks, diagonal = m.efm_xyz
+      blocks.zero_()
+      diagonal.fill_(-1)
+      wp.launch(
+        _index_xyz_blocks,
+        dim=blocks.size,
+        inputs=[m.nflexvert, m.flex_edge, m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind],
+        outputs=[blocks, diagonal],
+      )
+    for name in ("body_pos", "body_mass", "body_subtreemass", "body_invweight0", "dof_invweight0", "dof_damping"):
+      src, dst = getattr(model, name), getattr(m, name)
+      wp.copy(dst, src, count=src.size)
+      if src.size < dst.size:
+        tail = dst[0, src.size :]
+        if name in ("body_pos", "dof_damping"):
+          tail.zero_()
+        else:
+          tail.fill_(1.0)
+    wp.copy(m.flex_elemnum, model.flex_elemnum)
+    # Reset unused state on shrink. No active DOF can receive a force or a
+    # stiffness contribution from a spare row.
+    for name in ("qpos", "qvel", "qacc", "qacc_warmstart", "qfrc_applied", "time", "overflow"):
+      src, dst = getattr(data, name), getattr(d, name)
+      wp.copy(dst, src, count=src.size)
+      if src.size < dst.size:
+        dst[0, src.size :].zero_()

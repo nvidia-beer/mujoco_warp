@@ -13,7 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 
-from typing import Optional
+from typing import Callable, Optional
 
 import warp as wp
 
@@ -3472,6 +3472,48 @@ def _scatter_xyz_block(
           wp.atomic_add(efm_K_val_out, world, col, block[r, c])
 
 
+@wp.kernel(enable_backward=False)
+def _eff_xyz_stiffness(
+  # Model:
+  opt_timestep: wp.array[float],
+  opt_disableflags: int,
+  nflexvert: int,
+  flex_stiffness: wp.array[float],
+  flex_damping: wp.array[float],
+  # Data in:
+  flexvert_hessian_in: wp.array2d[vec6],
+  flexedge_hessian_in: wp.array2d[wp.mat33],
+  # In:
+  blocks_in: wp.array[wp.vec3i],
+  # Data out:
+  efm_K_val_out: wp.array2d[float],
+):
+  # Independent, world-aligned slides: J = I and one source owns each block.
+  # Only the addresses survive a step; Hessians and damping remain live.
+  worldid, slot = wp.tid()
+  item = blocks_in[slot]
+  if item[1] == 0 or flex_stiffness[0] == 0.0:
+    return
+  dt = opt_timestep[worldid % opt_timestep.shape[0]]
+  s1 = 0.0 if (opt_disableflags & DisableBit.SPRING) else dt * dt
+  s2 = 0.0 if (opt_disableflags & DisableBit.DAMPER) else dt
+  scale = s1 + s2 * wp.max(0.0, flex_damping[0])
+  if scale == 0.0:
+    return
+  source = item[2]
+  if source < nflexvert:
+    h = flexvert_hessian_in[worldid, source]
+    block = wp.mat33(h[0], h[1], h[2], h[1], h[3], h[4], h[2], h[4], h[5])
+  else:
+    edge = source - nflexvert
+    block = flexedge_hessian_in[worldid, edge // 2]
+    if edge % 2:
+      block = wp.transpose(block)
+  for r in range(3):
+    for c in range(3):
+      efm_K_val_out[worldid, item[0] + r * item[1] + c] = scale * block[r, c]
+
+
 @cache_kernel
 def _eff_flex_stretch_stiff_vert(general_csr: bool, max_records: int, deterministic: bool = False):
   module_options = {"enable_backward": False}
@@ -3635,6 +3677,8 @@ def _eff_flex_stretch_stiff_edge(general_csr: bool, max_records: int, determinis
 
     va = flex_vertadr[f]
     edge = flex_edge[edgeid]
+    if edge[0] == edge[1]:
+      return  # inactive workspace edge
     gvi = va + edge[side]
     gvj = va + edge[1 - side]
 
@@ -4594,10 +4638,16 @@ def _eff_add_efmK_qH_diag(
   efm_K_val_in: wp.array2d[float],
   # In:
   qH_eff_in: wp.array2d[float],
+  xyz_diagonal_in: wp.array[int],
   # Out:
   qH_eff_out: wp.array2d[float],
 ):
   worldid, dofid = wp.tid()
+  if xyz_diagonal_in:
+    idx = xyz_diagonal_in[dofid]
+    if idx >= 0:
+      qH_eff_out[worldid, dofid] = qH_eff_in[worldid, dofid] + efm_K_val_in[worldid, idx]
+    return
   rownnz = efm_K_rownnz[dofid]
   if rownnz <= 0 or tree_dofnum[dof_treeid[dofid]] != 3:
     return
@@ -5267,6 +5317,26 @@ def _pcg_beta_and_p_update_tiled(
     efm_p_out[worldid, dofid] = efm_z_in[worldid, dofid] + beta * efm_p_out[worldid, dofid]
 
 
+def eff_pcg_slots(m: Model, d: Data) -> int:
+  """Packed row width for multi-CTA PCG, or zero for incompatible layouts."""
+  # Store integer columns exactly in float4s. The product assumes diagonal mass and preconditioner.
+  if (
+    4096 <= m.nv <= 2**24
+    and d.nworld <= 8
+    and d.qpos.device.is_cuda
+    and m.opt.graph_conditional
+    and m.opt.iterations >= 8
+    and m.nefmK >= 12 * m.nv
+    and m.nC == m.nv
+    and d.qHLD.shape[1] == 0
+    and not (m.efm_chol_active or m.nflexrodedge or m.has_fluid or m.opt.deterministic)
+    and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+  ):
+    return min(32, 2 * m.nefmK // (3 * m.nv))
+  return 0
+
+
 @wp.kernel(module="unique", enable_backward=False)
 def _pack_csr_triples(
   # Model:
@@ -5299,6 +5369,72 @@ def _add_triple(s: float, v: wp.vec4, p: wp.array2d[float], w: int) -> float:
   return s + v[0] * p[w, c] + v[1] * p[w, c + 1] + v[2] * p[w, c + 2]
 
 
+@wp.func
+def _packed_stiffness(
+  w: int,
+  i: int,
+  nnz: wp.array[int],
+  adr: wp.array[int],
+  col: wp.array[int],
+  diag: wp.array2d[float],
+  val: wp.array2d[float],
+  packed: wp.array3d[wp.vec4],
+  limit: wp.array[int],
+  p: wp.array2d[float],
+) -> float:
+  s = diag[w, i] * p[w, i]
+  size = nnz[i]
+  count = wp.min(size // 3, limit[i])
+  # Issue several independent gathers while preserving the order of the row sum.
+  for group in range(count // 4):
+    for slot in range(4):
+      s = _add_triple(s, packed[w, 4 * group + slot, i], p, w)
+  for j in range(4 * (count // 4), count):
+    s = _add_triple(s, packed[w, j, i], p, w)
+  # Irregular columns and arbitrarily long rows keep their original CSR order.
+  start = adr[i]
+  for k in range(start + 3 * count, start + size):
+    s += val[w, k] * p[w, col[k]]
+  return s
+
+
+@wp.func_native("""
+#if defined(__CUDA_ARCH__)
+  return __fmul_rn(mass, x);
+#else
+  return mass * x;
+#endif
+""")
+def _rounded_mass_product(mass: float, x: float) -> float:
+  """Match the separately accumulated mass term in _eff_mul_m, not a fused multiply-add."""
+  ...
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _prediction_product(
+  # Model:
+  efm_K_rownnz: wp.array[int],
+  efm_K_rowadr: wp.array[int],
+  efm_K_colind: wp.array[int],
+  # Data in:
+  M_in: wp.array2d[float],
+  efm_diag_in: wp.array2d[float],
+  efm_K_val_in: wp.array2d[float],
+  # In:
+  packed_in: wp.array3d[wp.vec4],
+  limit_in: wp.array[int],
+  x_in: wp.array2d[float],
+  done_in: wp.array[bool],
+  # Out:
+  ax_out: wp.array2d[float],
+):
+  w, i = wp.tid()
+  if done_in[w]:
+    return
+  s = _packed_stiffness(w, i, efm_K_rownnz, efm_K_rowadr, efm_K_colind, efm_diag_in, efm_K_val_in, packed_in, limit_in, x_in)
+  ax_out[w, i] = _rounded_mass_product(M_in[w, i], x_in[w, i]) + s
+
+
 @wp.kernel(module="unique", enable_backward=False)
 def _pcg_product_blocks(
   # Model:
@@ -5326,19 +5462,7 @@ def _pcg_product_blocks(
   width = wp.block_dim()
   for i in range(block * width + lane, p_in.shape[1], width * pap_out.shape[1]):
     p = p_in[w, i]
-    s = efm_diag_in[w, i] * p
-    nnz = efm_K_rownnz[i]
-    count = wp.min(nnz // 3, limit_in[i])
-    # Issue several independent gathers while preserving the order of the row sum.
-    for group in range(count // 4):
-      for slot in range(4):
-        s = _add_triple(s, packed_in[w, 4 * group + slot, i], p_in, w)
-    for j in range(4 * (count // 4), count):
-      s = _add_triple(s, packed_in[w, j, i], p_in, w)
-    # Irregular columns and arbitrarily long rows keep their original CSR order.
-    start = efm_K_rowadr[i]
-    for k in range(start + 3 * count, start + nnz):
-      s += efm_K_val_in[w, k] * p_in[w, efm_K_colind[k]]
+    s = _packed_stiffness(w, i, efm_K_rownnz, efm_K_rowadr, efm_K_colind, efm_diag_in, efm_K_val_in, packed_in, limit_in, p_in)
     ap = M_in[w, i] * p + s
     ap_out[w, i] = ap
     pap += p * ap
@@ -5709,11 +5833,31 @@ def eff_build(m: Model, d: Data):
 
   if m.nefmK > 0:
     d.efm_K_val.zero_()
+    if d.efm_K_triples is not None:
+      # Until parallel PCG packs this metric, consumers must use the full CSR.
+      d.efm_K_triples[1].zero_()
 
     det_atomics = bool(m.opt.deterministic & DeterminismType.ATOMICS)
     gen_csr = m.efm_general_csr
     c2 = m.efm_max_chain * m.efm_max_chain
-    if m.has_flex_elasticity:
+    if m.efm_xyz is not None:
+      wp.launch(
+        _eff_xyz_stiffness,
+        dim=(d.nworld, m.efm_xyz[0].size),
+        inputs=[
+          m.opt.timestep,
+          m.opt.disableflags,
+          m.nflexvert,
+          m.flex_stiffness,
+          m.flex_damping,
+          d.flexvert_hessian,
+          d.flexedge_hessian,
+          m.efm_xyz[0],
+        ],
+        outputs=[d.efm_K_val],
+        block_dim=128,
+      )
+    elif m.has_flex_elasticity:
       wp.launch(
         _eff_flex_stretch_stiff_vert(gen_csr, (c2 if gen_csr else 9) if det_atomics else 0, det_atomics),
         dim=(d.nworld, m.nflexvert),
@@ -6424,6 +6568,7 @@ def eff_actuation(m: Model, d: Data):
         m.efm_K_colind,
         d.efm_K_val,
         qH_eff,
+        m.efm_xyz[1] if m.efm_xyz is not None else None,
       ],
       outputs=[qH_eff],
     )
@@ -7710,6 +7855,61 @@ def eff_prec(
     )
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _check_flex_prediction(
+  # Model:
+  opt_tolerance: wp.array[float],
+  # Data in:
+  qHDiagInv_in: wp.array2d[float],
+  # In:
+  tol_floor: float,
+  x_in: wp.array2d[float],
+  ax_in: wp.array2d[float],
+  bn_in: wp.array[float],
+  # Out:
+  qacc_out: wp.array2d[float],
+  r_out: wp.array2d[float],
+  p_out: wp.array2d[float],
+  rz_out: wp.array[float],
+  done_out: wp.array[bool],
+  nsolving_out: wp.array[int],
+):
+  w, lane = wp.tid()
+  if done_out[w]:
+    return
+
+  # The zero start is still intact. Only replace it if both the true residual
+  # and the quadratic objective improve. Keep the ORIGINAL rhs norm for CG.
+  rr = float(0.0)
+  rz = float(0.0)
+  decrease = float(0.0)
+  for i in range(lane, x_in.shape[1], wp.block_dim()):
+    b = r_out[w, i]
+    r = b - ax_in[w, i]
+    rr += r * r
+    rz += r * (qHDiagInv_in[w, i] * r)
+    decrease += x_in[w, i] * (b + r)
+  norm = wp.tile_sum(wp.tile(rr))[0]
+  weighted = wp.tile_sum(wp.tile(rz))[0]
+  gain = wp.tile_sum(wp.tile(decrease))[0]
+  if not (norm < bn_in[w] and wp.isfinite(weighted) and wp.isfinite(gain) and gain > 0.0):
+    return
+  tol = wp.max(opt_tolerance[w % opt_tolerance.shape[0]], tol_floor)
+  converged = norm == 0.0 or norm < tol * tol * bn_in[w]
+  if not converged and weighted <= 0.0:
+    return
+  for i in range(lane, x_in.shape[1], wp.block_dim()):
+    r = r_out[w, i] - ax_in[w, i]
+    qacc_out[w, i] = x_in[w, i]
+    r_out[w, i] = r
+    p_out[w, i] = qHDiagInv_in[w, i] * r
+  if lane == 0:
+    rz_out[w] = weighted
+    if converged:
+      done_out[w] = True
+      wp.atomic_sub(nsolving_out, 0, 1)  # kernel_analyzer: ignore[atomic]
+
+
 @event_scope
 def eff_solve(
   m: Model,
@@ -7719,6 +7919,7 @@ def eff_solve(
   efm_con: Optional[tuple] = None,
   skip: Optional[wp.array] = None,
   tol_floor: float = 1e-5,
+  flex_predict: Optional[Callable] = None,
 ):
   """Solves the effective metric system M_hat * qacc = qfrc_eff."""
   has_spring_or_damper = not ((m.opt.disableflags & DisableBit.SPRING) and (m.opt.disableflags & DisableBit.DAMPER))
@@ -7729,6 +7930,20 @@ def eff_solve(
   has_ext_efm_con = has_efm_con(m, efm_con)
   has_flex_any = has_ext_efm_con or (
     has_spring_or_damper and (m.nefmK > 0 or m.nflexrodhinge > 0 or m.has_non_simple_flex or not m.flex_interp_assemblable)
+  )
+  # Only forward smooth solves pass a predictor. Never call it on constraint
+  # directions, adjoint solves, or a coupled rigid/solid metric.
+  predict = (
+    flex_predict is not None
+    and m.flex_rebuild_prefix.certified
+    and m.opt.iterations > 0
+    and has_spring_or_damper
+    and m.nC == m.nv
+    and d.qHLD.shape[1] == 0
+    and not (m.efm_chol_active or m.nflexrodedge or m.has_fluid or m.opt.deterministic)
+    and not (has_efm_tendon or has_efm_actuator or has_ext_efm_con)
+    and not (m.opt.enableflags & EnableBit.SLEEP)
+    and skip is None
   )
 
   # Fused per-world PCG kernel for diagonal-qH CSR systems (low actuator count avoids serial
@@ -7746,6 +7961,7 @@ def eff_solve(
     and not has_efm_con(m, efm_con)
     and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
     and not (m.efm_prec_exact and not has_ext_efm_con and skip is None)
+    and not predict
     and (m.nv <= 512 or d.nworld >= 32)
   ):
     efm_r = wp.empty((d.nworld, m.nv), dtype=float)
@@ -7873,26 +8089,15 @@ def eff_solve(
     outputs=[qacc, efm_r, efm_p, efm_rz, efm_bn, efm_done, efm_nsolving],
     block_dim=m.block_dim.eff_pcg,
   )
+  if predict:
+    # Reuse z and Ap before the first iteration. r still contains b.
+    flex_predict(m, d, efm_r, efm_z)
 
   max_it = m.opt.iterations
 
   # For a few large worlds a single CTA per reduction leaves most SMs idle.
-  # Only use the assembled product when the mass and preconditioner are diagonal.
-  parallel = (
-    4096 <= m.nv <= 2**24  # column indices in packed float4s must be exact
-    and d.nworld <= 8
-    and qacc.device.is_cuda
-    and m.opt.graph_conditional
-    and max_it >= 8
-    and m.nefmK >= 12 * m.nv
-    and m.nC == m.nv
-    and d.qHLD.shape[1] == 0
-    and not (m.efm_chol_active or m.nflexrodedge or m.has_fluid or m.opt.deterministic)
-    and not (has_efm_tendon or has_efm_actuator or has_ext_efm_con)
-    and (m.efm_general_csr or (not m.has_non_simple_flex and m.flex_interp_assemblable))
-    and not (m.opt.enableflags & EnableBit.SLEEP)
-    and skip is None
-  )
+  slots = eff_pcg_slots(m, d)
+  parallel = slots > 0 and not (has_efm_tendon or has_efm_actuator or has_ext_efm_con) and skip is None
   efm_iter = wp.zeros(d.nworld if parallel else 1, dtype=int)
   if parallel:
     width = 256
@@ -7901,14 +8106,37 @@ def eff_solve(
     rr = wp.empty(grid, dtype=float)
     rz = wp.empty(grid, dtype=float)
     old_rz = wp.empty(d.nworld, dtype=float)
-    slots = min(32, 2 * m.nefmK // (3 * m.nv))
-    packed = wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4)
-    limit = wp.full(m.nv, slots, dtype=int)
+    if d.efm_K_triples is None:
+      packed = wp.empty((d.nworld, slots, m.nv), dtype=wp.vec4)
+      limit = wp.empty(m.nv, dtype=int)
+    else:
+      packed, limit = d.efm_K_triples
+    limit.fill_(packed.shape[1])
     wp.launch(
       _pack_csr_triples,
       dim=(d.nworld, m.nv, 8),
       inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.efm_K_val],
       outputs=[packed, limit],
+    )
+
+  if predict:
+    # Reuse only this solve's freshly packed rows. Keep the general metric
+    # for other layouts and the same residual and energy checks for both.
+    if parallel and m.flex_rebuild_prefix.aligned_xyz and m.opt.integrator == IntegratorType.DISCRETE:
+      wp.launch(
+        _prediction_product,
+        dim=(d.nworld, m.nv),
+        inputs=[m.efm_K_rownnz, m.efm_K_rowadr, m.efm_K_colind, d.M, d.efm_diag, d.efm_K_val, packed, limit, efm_z, efm_done],
+        outputs=[efm_Ap],
+      )
+    else:
+      eff_mul_m(m, d, efm_Ap, efm_z, flex_scratch=flex_scratch)
+    wp.launch_tiled(
+      _check_flex_prediction,
+      dim=d.nworld,
+      inputs=[m.opt.tolerance, d.qHDiagInv, tol_floor, efm_z, efm_Ap, efm_bn],
+      outputs=[qacc, efm_r, efm_p, efm_rz, efm_done, efm_nsolving],
+      block_dim=m.block_dim.eff_pcg,
     )
 
   def _pcg_iteration():
